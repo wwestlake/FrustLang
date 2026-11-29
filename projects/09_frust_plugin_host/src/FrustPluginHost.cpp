@@ -438,7 +438,11 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
         return nullptr;
     }
     llvm::orc::JITDylib& JD = *jdOrErr;
-    JD.addToLinkOrder(*s.hostDylib);
+    // Look up the plugin's own symbols, then the host dylib. The host dylib holds the functions the application registered
+    // and the process symbols, and it must win over anything else on the default link order so an embedding application can
+    // supply its own implementation of a runtime symbol (for example exit, see creation/frust/PanicGuard.h).
+    JD.setLinkOrder({{&JD, llvm::orc::JITDylibLookupFlags::MatchAllSymbols},
+                     {s.hostDylib, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}});
 
     llvm::orc::ThreadSafeContext tsc(std::move(context));
     llvm::orc::ThreadSafeModule tsm(std::move(module), tsc);
