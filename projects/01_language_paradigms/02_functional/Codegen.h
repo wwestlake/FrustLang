@@ -706,6 +706,33 @@ private:
     // unlike user structs, there's no Frust-level name to recover it
     // by - namedValueVectorElementType is what tells push/get/index
     // which element type T to use at each site.
+    // Emits `if (idx < 0 || idx >= length) { print "Vector index out of bounds"; exit(1) }` for a Vector<T> header pointer,
+    // and leaves the insert point in the in-bounds block. Same panic sequence as the bracket-write check.
+    void emitVectorReadBoundsCheck(llvm::Value* headerPtr, llvm::Value* idx) {
+        llvm::StructType* hdrTy = vectorHeaderType();
+        llvm::Type* ptrTy = llvm::PointerType::getUnqual(context);
+        llvm::Type* i64Ty = llvm::Type::getInt64Ty(context);
+        llvm::Value* len = builder.CreateLoad(i64Ty, builder.CreateStructGEP(hdrTy, headerPtr, 1), "veclen");
+        llvm::Value* idx64 = builder.CreateSExtOrTrunc(idx, i64Ty);
+        llvm::Value* ok = builder.CreateAnd(builder.CreateICmpSGE(idx64, llvm::ConstantInt::get(i64Ty, 0)),
+                                            builder.CreateICmpSLT(idx64, len));
+        llvm::Function* fn = builder.GetInsertBlock()->getParent();
+        llvm::BasicBlock* okBB = llvm::BasicBlock::Create(context, "vecread_ok", fn);
+        llvm::BasicBlock* panicBB = llvm::BasicBlock::Create(context, "vecread_oob", fn);
+        builder.CreateCondBr(ok, okBB, panicBB);
+        builder.SetInsertPoint(panicBB);
+        llvm::FunctionCallee printFn = module.getOrInsertFunction("frust_print_str",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(context), {ptrTy}, false));
+        llvm::Constant* msg = llvm::ConstantDataArray::getString(context, "frust: Vector index out of bounds\n");
+        auto* msgGlobal = new llvm::GlobalVariable(module, msg->getType(), true, llvm::GlobalValue::PrivateLinkage, msg, ".vec_read_oob_msg");
+        builder.CreateCall(printFn, {msgGlobal});
+        llvm::FunctionCallee exitFn = module.getOrInsertFunction("exit",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(context), {llvm::Type::getInt32Ty(context)}, false));
+        builder.CreateCall(exitFn, {llvm::ConstantInt::get(llvm::Type::getInt32Ty(context), 1)});
+        builder.CreateUnreachable();
+        builder.SetInsertPoint(okBB);
+    }
+
     llvm::StructType* vectorHeaderType() {
         llvm::Type* ptrTy = llvm::PointerType::getUnqual(context);
         llvm::Type* i64Ty = llvm::Type::getInt64Ty(context);
@@ -888,6 +915,7 @@ private:
             }
             llvm::Value* idx = compileExpr(expr.args[0]);
             if (!idx) return nullptr;
+            emitVectorReadBoundsCheck(headerPtr, idx);
             llvm::Value* dataPtr = builder.CreateLoad(ptrTy, dataFieldPtr, "vecdata");
             llvm::Value* elemPtr = builder.CreateGEP(elemTy, dataPtr, idx, "vecelemptr");
             return builder.CreateLoad(elemTy, elemPtr, "vecget");
@@ -1914,6 +1942,11 @@ private:
             && type->genericArgs[1].isIntConst) {
             return llvm::PointerType::getUnqual(context);
         }
+
+        // Vector<T> - a pointer to the shared { data, length, capacity } header (see vectorHeaderType). Resolving it here
+        // lets a Vector cross an `extern fn` boundary, so a host can read its length and elements directly.
+        if (n == "Vector" && type->genericArgs.size() == 1 && !type->genericArgs[0].isIntConst && type->genericArgs[0].type)
+            return llvm::PointerType::getUnqual(context);
 
         auto structIt = structTypes.find(n);
         if (structIt != structTypes.end()) return llvm::PointerType::getUnqual(context); // structs are always passed/held by pointer
@@ -3224,6 +3257,7 @@ private:
                 llvm::StructType* hdrTy = vectorHeaderType();
                 llvm::Type* elemTy = resolveTypeByName(vecElemIt->second);
                 llvm::Type* ptrTy = llvm::PointerType::getUnqual(context);
+                emitVectorReadBoundsCheck(headerPtr, idx);
                 llvm::Value* dataFieldPtr = builder.CreateStructGEP(hdrTy, headerPtr, 0);
                 llvm::Value* dataPtr = builder.CreateLoad(ptrTy, dataFieldPtr, "vecdata");
                 llvm::Value* elemPtr = builder.CreateGEP(elemTy, dataPtr, idx, "vecelemptr");
