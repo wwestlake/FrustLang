@@ -262,11 +262,7 @@ bounds check - out-of-range writes are the actually dangerous case a
 growable collection needs this for, so a clear runtime panic (print +
 `exit(1)`, mirroring `emitRefinementCheck`'s own panic sequence
 verbatim) replaces what would otherwise be silent heap corruption.
-**Honest, found-but-not-fixed gap**: `.get(i)`/bracket READ still have
-NO bounds check of their own (confirmed - neither ever did, before or
-after this change) - reading past the end is undefined, not a clean
-error. Scope stayed to write, per how this item was queued; read's own
-missing check is real, separate, smaller follow-on work.
+**Update 2026-11-29**: `.get(i)` and bracket READ now have the same bounds check as bracket write (`frust: Vector index out of bounds`, exit 1). `Vector<T>` also resolves as an `extern fn` parameter type, passed as the pointer to its `{ data, length, capacity }` header, so a host reads the length and elements directly (verified in the Engine `creation_engine_host_buffers_smoke`: `Vector<f32>`, `Vector<i64>`, `Array<f32, N>` with a count, and host writes into a plugin-owned `Array`). Remaining limitation: a `Vector<T>` function parameter or struct field has no element-type tracking inside FRust code, so FRust-side indexing of one still needs a local `let` binding.
 
 Verified (`test_vector.frust`, `frust_compiler.exe` direct-run): five
 pushes, then bracket-write into a previously-pushed middle index AND
