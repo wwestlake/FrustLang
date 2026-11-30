@@ -444,6 +444,12 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
     JD.setLinkOrder({{&JD, llvm::orc::JITDylibLookupFlags::MatchAllSymbols},
                      {s.hostDylib, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}});
 
+    // The module compiles to machine code the first time any of its symbols is looked up, and that can take seconds. Do it
+    // here, while the plugin loads, so it never happens inside a host's first call (a game tick or a network pump).
+    std::string warmSymbol;
+    for (const auto& function : *module)
+        if (!function.isDeclaration()) { warmSymbol = function.getName().str(); break; }
+
     llvm::orc::ThreadSafeContext tsc(std::move(context));
     llvm::orc::ThreadSafeModule tsm(std::move(module), tsc);
     if (auto err = s.jit->addIRModule(JD, std::move(tsm))) {
@@ -452,6 +458,15 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
             llvm::consumeError(std::move(rmErr));
         }
         return nullptr;
+    }
+
+    if (!warmSymbol.empty()) {
+        auto warmed = s.jit->lookup(JD, warmSymbol);
+        if (!warmed) {
+            reportError("JIT compile failed for '" + std::string(path) + "': " + llvm::toString(warmed.takeError()));
+            if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) llvm::consumeError(std::move(rmErr));
+            return nullptr;
+        }
     }
 
     s.lastAstHashByPath[path] = astHash;
