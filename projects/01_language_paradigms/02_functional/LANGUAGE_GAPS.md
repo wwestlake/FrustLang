@@ -1146,6 +1146,20 @@ type, never a destructured shape.
 
 ## CRITICAL BUGS (post-2026-09-08, found in the wild)
 
+### Array and Vector allocations were never freed (FrustLang#47, fixed 2026-12-07)
+
+Every `Array::new()` and `Vector::new()` was a `malloc` with no `free` anywhere: a game pod that builds scratch arrays
+each tick leaked continuously (the Creation Engine planet probe grew about 2 MiB/s with two idle players, and the Debug
+CRT's exit-time leak dump took minutes). Fixed with compile-time ownership, FRUST_LANG_SPEC.md 2.5: owned bindings and
+temporaries are freed at scope exit, on every loop iteration, and on return/break/continue; moves, borrows, assignment,
+struct fields and the host boundary have defined rules, and the unsafe cases are compile errors. Verified by
+`CreationEngineCollectionOwnershipSmoke` (Creation Engine tests): 19 programs with hand-predicted results (including a
+churn loop of 100,000 iterations), each run 2000 times with counting malloc/free host wrappers showing zero unfreed
+allocations, a known-leak control that must be detected, and 12 rejected programs with their diagnostics.
+
+Still open, outside this fix: a plain struct literal (`Foo { ... }`, malloc'd since the struct-return fix above), an
+`own` struct the escape check gives up on, enum payloads and closure environments are still never freed.
+
 ### Types could not name enums or interfaces declared later - "unknown type"
 
 **Status: DONE - 2026-10-02, verified on a Debug build.** Breaks the

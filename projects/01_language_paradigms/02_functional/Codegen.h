@@ -394,6 +394,49 @@ private:
     // was held to.
     std::vector<std::vector<std::string>> ownScopeStack;
     std::vector<size_t> loopOwnScopeDepth;
+
+    // Array and Vector ownership (FrustLang#47; FRUST_LANG_SPEC.md "Array and Vector ownership"). A local Array or Vector
+    // binding OWNS its allocation and frees it when its scope exits (block end, every loop iteration, return, break,
+    // continue), or before a new value is assigned to it. Passing it to a function, or to a host function, lends it for
+    // the call. `let b = a;`, `return a`, a block's tail `a`, `x = a` and a struct field initializer MOVE it: the old
+    // binding is dead and using it is a compile error. A parameter, or a binding made from a parameter, a struct field or
+    // another binding through an if/match/block, is a BORROW: it is never freed here and can't be returned, stored,
+    // moved or assigned to, and the binding it borrows from can't be moved or reassigned while the borrow is in scope. A
+    // call that returns an Array or Vector yields a TEMPORARY, freed at the end of its statement unless a let, return,
+    // assignment or struct field takes it. A struct's Array and Vector fields belong to the struct: they are freed when
+    // an `own` struct is dropped or a `shared` struct's last strong reference goes.
+    //
+    // Each owned binding and each temporary has a slot: an entry-block alloca that holds the pointer it currently owns,
+    // or null. Slots start null, a move or a take stores null, and a free stores null, so a value moved on some paths
+    // and not others, or created in only one branch, is still freed exactly once (freeing null does nothing).
+    struct CollectionType {
+        bool isVector = false;
+        std::string elemType;
+        int64_t count = 0;
+    };
+    struct OwnedCollection {
+        llvm::AllocaInst* slot = nullptr;
+        CollectionType type;
+        size_t loopDepth = 0;   // loopStack depth where it was declared: moving it inside a deeper loop is an error
+        bool isMut = false;
+    };
+    struct BorrowedCollection {
+        CollectionType type;
+        std::set<std::string> origins;   // owned bindings it borrows from (none for a parameter)
+    };
+    struct TempCollection {
+        llvm::AllocaInst* slot = nullptr;
+        CollectionType type;
+    };
+    std::unordered_map<std::string, OwnedCollection> ownedCollections;        // scoped like namedValues
+    std::unordered_map<std::string, BorrowedCollection> borrowedCollections;  // scoped like namedValues
+    std::set<llvm::AllocaInst*> movedCollectionSlots;                         // flow-sensitive, by slot
+    std::vector<std::vector<OwnedCollection>> collectionScopeStack;          // one frame per open block
+    std::vector<size_t> loopCollectionScopeDepth;
+    std::vector<std::vector<TempCollection>> tempScopeStack;                 // one frame per statement being compiled
+    std::vector<size_t> loopTempScopeDepth;
+    std::unordered_map<llvm::Value*, std::vector<llvm::AllocaInst*>> tempSlotsOfValue;  // value -> temporaries holding it
+    const TypeExpr* currentFnReturnTypeExpr = nullptr;
     // ownValueEscapes needs to scan "the rest of the CURRENT block's
     // statements, after the `let` being compiled" - the Block case below
     // sets these two right before compiling each statement (and restores
@@ -797,6 +840,424 @@ private:
         builder.CreateMemSet(dataPtr, llvm::ConstantInt::get(llvm::Type::getInt8Ty(context), 0),
             totalBytes, llvm::MaybeAlign(elemSize));
         return dataPtr;
+    }
+
+    // ---- Array and Vector ownership (FrustLang#47) - see ownedCollections' declaration for the model. ----
+
+    llvm::FunctionCallee getFreeFn() {
+        return module.getOrInsertFunction("free",
+            llvm::FunctionType::get(llvm::Type::getVoidTy(context), {llvm::PointerType::getUnqual(context)}, false));
+    }
+
+    static bool isCollectionTypeName(const std::string& name) { return name == "Vector" || name == "Array"; }
+
+    // 1 = an Array or Vector type (out filled), 0 = not one, -1 = an invalid one (diagnosed).
+    int collectionTypeOf(const TypeExpr* type, CollectionType& out) {
+        if (!type || type->isRawPointer || !isCollectionTypeName(type->name)) return 0;
+        out = CollectionType{};
+        if (type->name == "Vector") {
+            if (type->genericArgs.size() != 1 || type->genericArgs[0].isIntConst || !type->genericArgs[0].type) return 0;
+            out.isVector = true;
+            out.elemType = type->genericArgs[0].type->name;
+        } else if (!getArrayTypeInfo(type, out.elemType, out.count)) {
+            return 0;
+        }
+        auto subIt = currentGenericSubstitution.find(out.elemType);
+        if (subIt != currentGenericSubstitution.end()) out.elemType = subIt->second;
+        // Element ownership: an Array or Vector holds plain values. Elements are never owners, so a collection of
+        // collections (which would need per-element frees) is rejected rather than leaked.
+        if (isCollectionTypeName(out.elemType)) {
+            Diag() << "frust: codegen error: an " << type->name << " cannot hold " << out.elemType
+                   << " elements - collections of collections are not supported (FRUST_LANG_SPEC.md \"Array and Vector ownership\")\n";
+            hadCodegenError = true;
+            return -1;
+        }
+        return 1;
+    }
+
+    bool collectionTypeOfName(const std::string& name, CollectionType& out) {
+        if (auto it = ownedCollections.find(name); it != ownedCollections.end()) { out = it->second.type; return true; }
+        if (auto it = borrowedCollections.find(name); it != borrowedCollections.end()) { out = it->second.type; return true; }
+        return false;
+    }
+
+    // The Array/Vector type of an expression, when it has one that can be known before compiling it: a collection
+    // binding, a FRust call returning one, a collection field, or a block/if/match whose value is one.
+    bool inferCollectionType(const Expr* e, CollectionType& out) {
+        if (!e) return false;
+        switch (e->kind) {
+            case ExprKind::Identifier: return collectionTypeOfName(e->text, out);
+            case ExprKind::Call: {
+                const FunctionDecl* d = calleeDecl(*e);
+                return d && !d->isExtern && collectionTypeOf(d->returnType, out) == 1;
+            }
+            case ExprKind::Member: return collectionTypeOf(inferMemberFieldType(*e), out) == 1;
+            case ExprKind::Block: return !e->statements.empty() && inferCollectionType(e->statements.back(), out);
+            case ExprKind::If: return inferCollectionType(e->lhs, out) || inferCollectionType(e->elseExpr, out);
+            case ExprKind::Match:
+                for (auto& arm : e->matchArms) if (inferCollectionType(arm.body, out)) return true;
+                return false;
+            default: return false;
+        }
+    }
+
+    void recordCollectionTables(const std::string& name, const CollectionType& t) {
+        namedValueVectorElementType.erase(name);
+        namedValueArraySize.erase(name);
+        namedValueArrayElementType.erase(name);
+        if (t.isVector) {
+            namedValueVectorElementType[name] = t.elemType;
+        } else {
+            namedValueArraySize[name] = t.count;
+            namedValueArrayElementType[name] = t.elemType;
+        }
+    }
+
+    // A fresh slot in the current function's entry block, null until something is stored in it.
+    llvm::AllocaInst* makeCollectionSlot(const std::string& name) {
+        llvm::Function* fn = builder.GetInsertBlock()->getParent();
+        llvm::BasicBlock& entry = fn->getEntryBlock();
+        llvm::IRBuilder<> tmp(&entry, entry.begin());
+        llvm::PointerType* ptrTy = llvm::PointerType::getUnqual(context);
+        llvm::AllocaInst* slot = tmp.CreateAlloca(ptrTy, nullptr, name);
+        tmp.CreateStore(llvm::ConstantPointerNull::get(ptrTy), slot);
+        return slot;
+    }
+
+    // Frees one Array (its element block) or Vector (its element block, then its header). Null is a no-op.
+    void emitCollectionFree(llvm::Value* ptr, const CollectionType& t) {
+        if (!t.isVector) {
+            builder.CreateCall(getFreeFn(), {ptr});
+            return;
+        }
+        llvm::PointerType* ptrTy = llvm::PointerType::getUnqual(context);
+        llvm::Function* fn = builder.GetInsertBlock()->getParent();
+        llvm::BasicBlock* freeBB = llvm::BasicBlock::Create(context, "vecfree", fn);
+        llvm::BasicBlock* doneBB = llvm::BasicBlock::Create(context, "vecfree.done", fn);
+        builder.CreateCondBr(builder.CreateICmpEQ(ptr, llvm::ConstantPointerNull::get(ptrTy)), doneBB, freeBB);
+        builder.SetInsertPoint(freeBB);
+        llvm::Value* data = builder.CreateLoad(ptrTy, builder.CreateStructGEP(vectorHeaderType(), ptr, 0), "vecfree.data");
+        builder.CreateCall(getFreeFn(), {data});
+        builder.CreateCall(getFreeFn(), {ptr});
+        builder.CreateBr(doneBB);
+        builder.SetInsertPoint(doneBB);
+    }
+
+    void dropCollectionSlot(llvm::AllocaInst* slot, const CollectionType& t) {
+        llvm::PointerType* ptrTy = llvm::PointerType::getUnqual(context);
+        emitCollectionFree(builder.CreateLoad(ptrTy, slot, "drop"), t);
+        builder.CreateStore(llvm::ConstantPointerNull::get(ptrTy), slot);
+    }
+
+    void dropCollectionFrame(const std::vector<OwnedCollection>& frame) {
+        for (auto it = frame.rbegin(); it != frame.rend(); ++it) dropCollectionSlot(it->slot, it->type);
+    }
+
+    void dropTempFrame(const std::vector<TempCollection>& frame) {
+        for (auto it = frame.rbegin(); it != frame.rend(); ++it) dropCollectionSlot(it->slot, it->type);
+    }
+
+    // Every open block frame / statement frame at or past `depth` (return: 0; break/continue: the loop's entry depth).
+    void dropCollectionScopesFrom(size_t depth) {
+        for (size_t i = collectionScopeStack.size(); i-- > depth; ) dropCollectionFrame(collectionScopeStack[i]);
+    }
+    void dropTempScopesFrom(size_t depth) {
+        for (size_t i = tempScopeStack.size(); i-- > depth; ) dropTempFrame(tempScopeStack[i]);
+    }
+
+    // A loop body: anything its own blocks own or its tail leaves behind is freed at the end of every iteration, and
+    // break/continue free everything opened since the loop began.
+    void enterLoopCollections() {
+        loopCollectionScopeDepth.push_back(collectionScopeStack.size());
+        loopTempScopeDepth.push_back(tempScopeStack.size());
+        tempScopeStack.push_back({});
+    }
+    void leaveLoopCollections(bool bodyTerminated) {
+        if (!bodyTerminated) dropTempFrame(tempScopeStack.back());
+        tempScopeStack.pop_back();
+        loopCollectionScopeDepth.pop_back();
+        loopTempScopeDepth.pop_back();
+    }
+    void dropCollectionsSinceLoopEntry() {
+        if (loopTempScopeDepth.empty() || loopCollectionScopeDepth.empty()) return;
+        dropTempScopesFrom(loopTempScopeDepth.back());
+        dropCollectionScopesFrom(loopCollectionScopeDepth.back());
+    }
+    // A loop condition's temporaries are freed once the condition is decided, every time it is evaluated.
+    void endConditionTemps() {
+        dropTempFrame(tempScopeStack.back());
+        tempScopeStack.pop_back();
+    }
+
+    // A call's Array/Vector result: owned by a temporary until a let, return, assignment or field takes it, otherwise
+    // freed when its statement ends.
+    llvm::Value* registerTempCollection(llvm::Value* v, const CollectionType& t) {
+        if (tempScopeStack.empty()) tempScopeStack.push_back({});
+        llvm::AllocaInst* slot = makeCollectionSlot("tmp.own");
+        builder.CreateStore(v, slot);
+        tempScopeStack.back().push_back({slot, t});
+        tempSlotsOfValue[v] = {slot};
+        return v;
+    }
+
+    bool isTempCollection(llvm::Value* v) const { return v && tempSlotsOfValue.count(v); }
+
+    // Takes ownership away from the temporaries holding v (they no longer free it).
+    bool takeTempCollection(llvm::Value* v) {
+        auto it = tempSlotsOfValue.find(v);
+        if (it == tempSlotsOfValue.end()) return false;
+        llvm::PointerType* ptrTy = llvm::PointerType::getUnqual(context);
+        for (llvm::AllocaInst* slot : it->second) builder.CreateStore(llvm::ConstantPointerNull::get(ptrTy), slot);
+        tempSlotsOfValue.erase(it);
+        return true;
+    }
+
+    const FunctionDecl* calleeDecl(const Expr& call) {
+        if (!call.lhs) return nullptr;
+        std::string name;
+        if (call.lhs->kind == ExprKind::Identifier) {
+            if (namedValues.count(call.lhs->text)) return nullptr;   // a closure or function value
+            name = call.lhs->text;
+        } else if (call.lhs->kind == ExprKind::Path) {
+            name = call.lhs->pathSegments.front();
+            for (size_t i = 1; i < call.lhs->pathSegments.size(); ++i) name += "::" + call.lhs->pathSegments[i];
+        } else if (call.lhs->kind == ExprKind::Member) {
+            auto typeName = inferStructTypeName(call.lhs->lhs);
+            if (!typeName) typeName = inferEnumTypeName(call.lhs->lhs);
+            if (!typeName) return nullptr;
+            name = mangleMethodName(*typeName, call.lhs->text);
+        } else {
+            return nullptr;
+        }
+        auto it = functionDeclsByName.find(name);
+        if (it == functionDeclsByName.end() && !currentNamespace.empty()) it = functionDeclsByName.find(currentNamespace + "::" + name);
+        return it != functionDeclsByName.end() ? it->second : nullptr;
+    }
+
+    llvm::Value* adoptCallResult(const Expr& call, llvm::Value* v) {
+        if (!v) return nullptr;
+        const FunctionDecl* decl = calleeDecl(call);
+        CollectionType t;
+        if (decl && !decl->isExtern && collectionTypeOf(decl->returnType, t) == 1) return registerTempCollection(v, t);
+        return v;
+    }
+
+    // The owned bindings an expression's collection value can refer to, for a borrow made from it.
+    void collectionOrigins(const Expr* e, std::set<std::string>& out) {
+        if (!e) return;
+        switch (e->kind) {
+            case ExprKind::Identifier:
+                if (ownedCollections.count(e->text)) out.insert(e->text);
+                else if (auto it = borrowedCollections.find(e->text); it != borrowedCollections.end())
+                    out.insert(it->second.origins.begin(), it->second.origins.end());
+                else if (!namedValues.count(e->text)) return;
+                else out.insert(e->text);   // a struct binding or parameter: moving or reassigning it ends the borrow too
+                break;
+            case ExprKind::Member: collectionOrigins(e->lhs, out); break;
+            case ExprKind::Block:
+                if (!e->statements.empty()) collectionOrigins(e->statements.back(), out);
+                break;
+            case ExprKind::If: collectionOrigins(e->lhs, out); collectionOrigins(e->elseExpr, out); break;
+            case ExprKind::Match: for (auto& arm : e->matchArms) collectionOrigins(arm.body, out); break;
+            default: break;
+        }
+    }
+
+    // An if/match value from several branches: if every branch produced a temporary, the merged value is owned by
+    // all of them (whichever ran holds it, the rest hold null); a mix of temporaries and borrows has no single owner.
+    bool mergeBranchTemps(llvm::Value* merged, const std::vector<llvm::Value*>& branchValues) {
+        size_t temps = 0;
+        std::vector<llvm::AllocaInst*> slots;
+        for (llvm::Value* v : branchValues) {
+            auto it = tempSlotsOfValue.find(v);
+            if (it == tempSlotsOfValue.end()) continue;
+            ++temps;
+            slots.insert(slots.end(), it->second.begin(), it->second.end());
+        }
+        if (temps == 0) return true;
+        if (temps != branchValues.size()) {
+            Diag() << "frust: codegen error: the branches of this if/match give an Array or Vector that is new in some "
+                   << "branches and borrowed in others - bind each branch's value explicitly\n";
+            hadCodegenError = true;
+            return false;
+        }
+        tempSlotsOfValue[merged] = std::move(slots);
+        return true;
+    }
+
+    bool hasLiveBorrowOf(const std::string& owner) {
+        for (auto& [name, b] : borrowedCollections) if (b.origins.count(owner)) return true;
+        return false;
+    }
+
+    // Checks that the owned binding `name` may be moved out of here; on success marks it moved and nulls its slot.
+    bool moveOwnedCollection(const std::string& name, bool leavingFunction = false) {
+        auto it = ownedCollections.find(name);
+        if (it == ownedCollections.end()) return false;
+        if (movedCollectionSlots.count(it->second.slot)) {
+            Diag() << "frust: codegen error: '" << name << "' was already moved\n";
+            hadCodegenError = true;
+            return false;
+        }
+        if (!leavingFunction && it->second.loopDepth < loopStack.size()) {
+            Diag() << "frust: codegen error: cannot move '" << name << "' inside a loop it was declared outside of "
+                   << "(it would be moved again on the next iteration)\n";
+            hadCodegenError = true;
+            return false;
+        }
+        if (!leavingFunction && hasLiveBorrowOf(name)) {
+            Diag() << "frust: codegen error: cannot move '" << name << "' while a borrow of it is in scope\n";
+            hadCodegenError = true;
+            return false;
+        }
+        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(context)), it->second.slot);
+        movedCollectionSlots.insert(it->second.slot);
+        return true;
+    }
+
+    // A collection value about to be owned by something else (a let, a return, an assignment, a struct field): an
+    // owned binding moves, a temporary is taken. Anything else is a borrow and can't be stored.
+    bool takeOwnershipOf(const Expr* src, llvm::Value* v, const char* what, bool leavingFunction = false) {
+        if (src && src->kind == ExprKind::Identifier && ownedCollections.count(src->text)) return moveOwnedCollection(src->text, leavingFunction);
+        if (takeTempCollection(v)) return true;
+        Diag() << "frust: codegen error: " << what << " needs an Array or Vector it can own - a new one, a call's "
+               << "result or an owned binding (moved), not a borrowed parameter, field or alias\n";
+        hadCodegenError = true;
+        return false;
+    }
+
+    void bindOwnedCollection(const std::string& name, llvm::Value* v, const CollectionType& t, bool isMut) {
+        llvm::AllocaInst* slot = makeCollectionSlot(name);
+        builder.CreateStore(v, slot);
+        OwnedCollection owned{slot, t, loopStack.size(), isMut};
+        namedValues[name] = slot;
+        ownedCollections[name] = owned;
+        borrowedCollections.erase(name);
+        if (collectionScopeStack.empty()) collectionScopeStack.push_back({});
+        collectionScopeStack.back().push_back(owned);
+        recordCollectionTables(name, t);
+    }
+
+    void bindBorrowedCollection(const std::string& name, llvm::Value* v, const CollectionType& t, std::set<std::string> origins) {
+        namedValues[name] = v;
+        ownedCollections.erase(name);
+        borrowedCollections[name] = BorrowedCollection{t, std::move(origins)};
+        recordCollectionTables(name, t);
+    }
+
+    // Frees the Array/Vector fields of a struct about to be released (an `own` drop, or a `shared` value's last strong
+    // reference) and nulls them.
+    void emitStructCollectionFieldFrees(llvm::Value* payloadPtr, const std::string& typeName) {
+        auto typesIt = structFieldTypes.find(typeName);
+        auto structIt = structTypes.find(typeName);
+        if (typesIt == structFieldTypes.end() || structIt == structTypes.end()) return;
+        auto& fieldIndex = structFieldIndex[typeName];
+        llvm::PointerType* ptrTy = llvm::PointerType::getUnqual(context);
+        for (auto& [fieldName, fieldType] : typesIt->second) {
+            CollectionType t;
+            if (collectionTypeOf(fieldType, t) != 1) continue;
+            auto idxIt = fieldIndex.find(fieldName);
+            if (idxIt == fieldIndex.end()) continue;
+            llvm::Value* fieldPtr = builder.CreateStructGEP(structIt->second, payloadPtr, idxIt->second);
+            emitCollectionFree(builder.CreateLoad(ptrTy, fieldPtr, fieldName + ".drop"), t);
+            builder.CreateStore(llvm::ConstantPointerNull::get(ptrTy), fieldPtr);
+        }
+    }
+
+    bool structHasCollectionFields(const std::string& typeName) {
+        auto typesIt = structFieldTypes.find(typeName);
+        if (typesIt == structFieldTypes.end()) return false;
+        for (auto& [fieldName, fieldType] : typesIt->second) {
+            (void)fieldName;
+            if (fieldType && !fieldType->isRawPointer && isCollectionTypeName(fieldType->name)) return true;
+        }
+        return false;
+    }
+
+    // `Vector::new()` / `Array::new()` written where the target's type is already known (an assignment or a struct
+    // field) - the call site alone can't say T or N. nullptr when `e` is not one of those.
+    llvm::Value* compileNewCollectionFor(const Expr* e, const CollectionType& t) {
+        if (!e || e->kind != ExprKind::Call || !e->lhs || e->lhs->kind != ExprKind::Path
+            || e->lhs->pathSegments.size() != 2 || e->lhs->pathSegments[1] != "new") return nullptr;
+        if (t.isVector && e->lhs->pathSegments[0] == "Vector") return compileVectorNew();
+        if (!t.isVector && e->lhs->pathSegments[0] == "Array") return compileArrayNew(resolveTypeByName(t.elemType), t.count);
+        return nullptr;
+    }
+
+    // The value for an Array/Vector slot that will own it: a new collection, a call's result (taken) or an owned
+    // binding (moved).
+    llvm::Value* compileOwnedCollectionValue(const Expr* e, const CollectionType& t, const char* what) {
+        if (llvm::Value* fresh = compileNewCollectionFor(e, t)) return fresh;
+        llvm::Value* v = compileExpr(e);
+        if (!v) return nullptr;
+        if (!takeOwnershipOf(e, v, what)) return nullptr;
+        return v;
+    }
+
+    // Per-function ownership state: compileFunction and closure bodies start clean and put the enclosing function's
+    // state back when they finish (monomorphized methods and closures are compiled in the middle of another function).
+    struct CollectionState {
+        std::unordered_map<std::string, OwnedCollection> owned;
+        std::unordered_map<std::string, BorrowedCollection> borrowed;
+        std::set<llvm::AllocaInst*> moved;
+        std::vector<std::vector<OwnedCollection>> scopes;
+        std::vector<size_t> loopScopes;
+        std::vector<std::vector<TempCollection>> temps;
+        std::vector<size_t> loopTemps;
+        std::unordered_map<llvm::Value*, std::vector<llvm::AllocaInst*>> tempValues;
+        const TypeExpr* returnType = nullptr;
+    };
+    CollectionState takeCollectionState() {
+        CollectionState s{std::move(ownedCollections), std::move(borrowedCollections), std::move(movedCollectionSlots),
+                          std::move(collectionScopeStack), std::move(loopCollectionScopeDepth), std::move(tempScopeStack),
+                          std::move(loopTempScopeDepth), std::move(tempSlotsOfValue), currentFnReturnTypeExpr};
+        ownedCollections.clear(); borrowedCollections.clear(); movedCollectionSlots.clear(); collectionScopeStack.clear();
+        loopCollectionScopeDepth.clear(); tempScopeStack.clear(); loopTempScopeDepth.clear(); tempSlotsOfValue.clear();
+        currentFnReturnTypeExpr = nullptr;
+        return s;
+    }
+    void putCollectionState(CollectionState&& s) {
+        ownedCollections = std::move(s.owned); borrowedCollections = std::move(s.borrowed); movedCollectionSlots = std::move(s.moved);
+        collectionScopeStack = std::move(s.scopes); loopCollectionScopeDepth = std::move(s.loopScopes);
+        tempScopeStack = std::move(s.temps); loopTempScopeDepth = std::move(s.loopTemps); tempSlotsOfValue = std::move(s.tempValues);
+        currentFnReturnTypeExpr = s.returnType;
+    }
+    struct CollectionStateScope {
+        Codegen& cg;
+        CollectionState saved;
+        explicit CollectionStateScope(Codegen& c) : cg(c), saved(c.takeCollectionState()) {}
+        ~CollectionStateScope() { cg.putCollectionState(std::move(saved)); }
+    };
+
+    // Starts a function or closure body: parameters of Array/Vector type are borrows; the base frames catch anything
+    // created outside any block.
+    bool beginCollectionFunction(const TypeExpr* returnType, const std::vector<Param>& params) {
+        currentFnReturnTypeExpr = returnType;
+        collectionScopeStack.push_back({});
+        tempScopeStack.push_back({});
+        CollectionType t;
+        if (collectionTypeOf(returnType, t) < 0) return false;
+        for (auto& p : params) {
+            int c = collectionTypeOf(p.type, t);
+            if (c < 0) return false;
+            if (c == 1) borrowedCollections[p.name] = BorrowedCollection{t, {}};
+        }
+        return true;
+    }
+
+    // Ends a function or closure body that fell off its end with `result`: a returned Array/Vector must be owned
+    // (taken), then the base frames are freed. False on an error (diagnosed).
+    bool endCollectionFunction(llvm::Value* result) {
+        CollectionType t;
+        if (result && collectionTypeOf(currentFnReturnTypeExpr, t) == 1 && !takeTempCollection(result)) {
+            Diag() << "frust: codegen error: a function can only return an Array or Vector it owns - a new one, a "
+                   << "call's result or a local binding, not a parameter, field or borrow\n";
+            hadCodegenError = true;
+            return false;
+        }
+        dropTempScopesFrom(0);
+        dropCollectionScopesFrom(0);
+        return true;
     }
 
     bool getArrayTypeInfo(const TypeExpr* type, std::string& elemTypeName, int64_t& count) {
@@ -2340,6 +2801,12 @@ private:
                 // aggregate value, breaking every GEP-based field-access/
                 // mutation/method-dispatch path that assumes "a struct value
                 // in hand is always its address."
+                if (auto ownIt = ownedCollections.find(expr->text);
+                    ownIt != ownedCollections.end() && movedCollectionSlots.count(ownIt->second.slot)) {
+                    Diag() << "frust: codegen error: '" << expr->text << "' was moved and can't be used here\n";
+                    hadCodegenError = true;
+                    return nullptr;
+                }
                 if (namedValueStructType.count(expr->text)) return it->second;
                 if (auto* alloca = llvm::dyn_cast<llvm::AllocaInst>(it->second)) {
                     return builder.CreateLoad(alloca->getAllocatedType(), alloca, expr->text);
@@ -2386,7 +2853,7 @@ private:
 
             case ExprKind::Binary: return compileBinary(*expr);
             case ExprKind::Unary: return compileUnary(*expr);
-            case ExprKind::Call: return compileCall(*expr);
+            case ExprKind::Call: return adoptCallResult(*expr, compileCall(*expr));
             case ExprKind::If: return compileIf(*expr);
             case ExprKind::Match: return compileMatch(*expr);
             case ExprKind::While: return compileWhile(*expr);
@@ -2422,10 +2889,11 @@ private:
                     && expr->lhs->lhs->pathSegments.size() == 2
                     && expr->lhs->lhs->pathSegments[0] == "Vector"
                     && expr->lhs->lhs->pathSegments[1] == "new") {
+                    CollectionType vecType;
+                    if (collectionTypeOf(expr->typeAnnotation, vecType) != 1) return nullptr;
                     llvm::Value* header = compileVectorNew();
                     if (!header) return nullptr;
-                    namedValues[expr->text] = header;
-                    namedValueVectorElementType[expr->text] = expr->typeAnnotation->genericArgs[0].type->name;
+                    bindOwnedCollection(expr->text, header, vecType, expr->isMut);
                     return header;
                 }
 
@@ -2450,11 +2918,12 @@ private:
                             Diag() << "frust: codegen error: Array<" << count << "> - size must be a positive integer\n";
                             return nullptr;
                         }
-                        llvm::Type* elemTy = resolveTypeByName(elemTypeName);
+                        CollectionType arrType;
+                        if (collectionTypeOf(expr->typeAnnotation, arrType) != 1) return nullptr;
+                        llvm::Type* elemTy = resolveTypeByName(arrType.elemType);
                         llvm::Value* data = compileArrayNew(elemTy, count);
                         if (!data) return nullptr;
-                        namedValues[expr->text] = data;
-                        recordArrayBinding(expr->text, expr->typeAnnotation);
+                        bindOwnedCollection(expr->text, data, arrType, expr->isMut);
                         return data;
                     }
                 }
@@ -2501,10 +2970,45 @@ private:
                             ? compileHeapStructLiteral(*expr->lhs, mangled)
                             : compileStructLiteral(*literalExpr, mangled);
                         if (!instancePtr) return nullptr;
+                        ownedCollections.erase(expr->text);
+                        borrowedCollections.erase(expr->text);
                         namedValues[expr->text] = instancePtr;
                         namedValueStructType[expr->text] = mangled;
                         return instancePtr;
                     }
+                }
+
+                // Array/Vector bindings (FrustLang#47): an owned binding moved in, or a call's result taken, makes
+                // this binding an owner; anything else (a parameter, a field, an if/match/block over bindings) makes
+                // it a borrow of the bindings it can refer to.
+                {
+                    CollectionType collType;
+                    int annotated = collectionTypeOf(expr->typeAnnotation, collType);
+                    if (annotated < 0) return nullptr;
+                    bool isCollection = annotated == 1;
+                    const Expr* init = expr->lhs;
+                    if (!isCollection && !expr->typeAnnotation) isCollection = inferCollectionType(init, collType);
+                    if (isCollection) {
+                        llvm::Value* collVal = compileExpr(init);
+                        if (!collVal) return nullptr;
+                        bool owns = false;
+                        if (init->kind == ExprKind::Identifier && ownedCollections.count(init->text)) {
+                            if (!moveOwnedCollection(init->text)) return nullptr;
+                            owns = true;
+                        } else if (takeTempCollection(collVal)) {
+                            owns = true;
+                        }
+                        if (owns) {
+                            bindOwnedCollection(expr->text, collVal, collType, expr->isMut);
+                        } else {
+                            std::set<std::string> origins;
+                            collectionOrigins(init, origins);
+                            bindBorrowedCollection(expr->text, collVal, collType, std::move(origins));
+                        }
+                        return collVal;
+                    }
+                    ownedCollections.erase(expr->text);
+                    borrowedCollections.erase(expr->text);
                 }
 
                 auto* val = compileExpr(expr->lhs);
@@ -2660,6 +3164,16 @@ private:
             case ExprKind::Return: {
                 auto* val = compileExpr(expr->lhs);
                 if (!val) return nullptr;
+                // A returned Array/Vector leaves the function owned by the caller (moved or taken here); then every
+                // open block's owned collections and every pending temporary are freed (FrustLang#47).
+                {
+                    CollectionType retColl;
+                    int returnsCollection = collectionTypeOf(currentFnReturnTypeExpr, retColl);
+                    if (returnsCollection < 0) return nullptr;
+                    if (returnsCollection == 1 && !takeOwnershipOf(expr->lhs, val, "returning an Array or Vector", true)) return nullptr;
+                    dropTempScopesFrom(0);
+                    dropCollectionScopesFrom(0);
+                }
                 // Was CreateRet(val) unconditionally - only the implicit
                 // block-tail-value return path (end of compileFunction)
                 // coerced to the function's declared return type. An
@@ -2695,6 +3209,7 @@ private:
             case ExprKind::Block: {
                 sharedScopeStack.push_back({});
                 ownScopeStack.push_back({});
+                collectionScopeStack.push_back({});
                 // Real block-level lexical scoping (LANGUAGE_GAPS.md #10):
                 // snapshot every namedValue* side table on entry and restore
                 // on every exit path, so a `let` inside this block can't
@@ -2715,7 +3230,9 @@ private:
                 auto savedClosureSig = namedValueClosureSignature;
                 auto savedSharedType = namedValueSharedType;
                 auto savedEnumType = namedValueEnumType;
-        auto savedWeakType = namedValueWeakType;
+                auto savedWeakType = namedValueWeakType;
+                auto savedOwnedCollections = ownedCollections;
+                auto savedBorrowedCollections = borrowedCollections;
                 auto restoreNamedValueState = [&]() {
                     namedValues = savedNamedValues;
                     namedValueStructType = savedStructType;
@@ -2728,24 +3245,47 @@ private:
                     namedValueSharedType = savedSharedType;
                     namedValueEnumType = savedEnumType;
                     namedValueWeakType = savedWeakType;
+                    ownedCollections = savedOwnedCollections;
+                    borrowedCollections = savedBorrowedCollections;
                 };
 
                 auto savedBlockStatements = currentBlockStatements;
                 auto savedBlockStatementIndex = currentBlockStatementIndex;
                 currentBlockStatements = &expr->statements;
 
+                // Each statement gets its own frame of temporaries (FrustLang#47): a call's Array/Vector result
+                // nobody took is freed when its statement ends. The tail statement's own value, if it is such a
+                // temporary, moves up to the enclosing statement as this block's value.
                 llvm::Value* last = nullptr;
                 for (size_t i = 0; i < expr->statements.size(); ++i) {
                     if (blockTerminated) break;
                     currentBlockStatementIndex = i;
+                    tempScopeStack.push_back({});
                     last = compileExpr(expr->statements[i]);
                     if (!last) {
+                        tempScopeStack.pop_back();
                         sharedScopeStack.pop_back();
                         ownScopeStack.pop_back();
+                        collectionScopeStack.pop_back();
                         currentBlockStatements = savedBlockStatements;
                         currentBlockStatementIndex = savedBlockStatementIndex;
                         restoreNamedValueState();
                         return nullptr;
+                    }
+                    std::vector<TempCollection> statementTemps = std::move(tempScopeStack.back());
+                    tempScopeStack.pop_back();
+                    if (blockTerminated) break;   // return/break/continue already freed this frame
+                    bool isTail = (i + 1 == expr->statements.size());
+                    auto mapped = isTail ? tempSlotsOfValue.find(last) : tempSlotsOfValue.end();
+                    for (auto tempIt = statementTemps.rbegin(); tempIt != statementTemps.rend(); ++tempIt) {
+                        bool propagates = mapped != tempSlotsOfValue.end()
+                            && std::find(mapped->second.begin(), mapped->second.end(), tempIt->slot) != mapped->second.end();
+                        if (propagates) {
+                            if (tempScopeStack.empty()) tempScopeStack.push_back({});
+                            tempScopeStack.back().push_back(*tempIt);
+                        } else {
+                            dropCollectionSlot(tempIt->slot, tempIt->type);
+                        }
                     }
                 }
                 currentBlockStatements = savedBlockStatements;
@@ -2767,11 +3307,47 @@ private:
                     if (!expr->statements.empty() && expr->statements.back()->kind == ExprKind::Identifier) {
                         skipName = expr->statements.back()->text;
                     }
+                    // An Array/Vector owned by this block and named as its tail moves out as a temporary of the
+                    // enclosing statement; a tail that borrows from one of this block's own collections would
+                    // outlive it (FrustLang#47).
+                    const Expr* tail = expr->statements.empty() ? nullptr : expr->statements.back();
+                    auto ownedHere = [&](const std::string& name) -> const OwnedCollection* {
+                        auto ownIt = ownedCollections.find(name);
+                        if (ownIt == ownedCollections.end()) return nullptr;
+                        for (auto& o : collectionScopeStack.back()) if (o.slot == ownIt->second.slot) return &o;
+                        return nullptr;
+                    };
+                    if (tail && tail->kind == ExprKind::Identifier && ownedHere(tail->text)) {
+                        const OwnedCollection* owned = ownedHere(tail->text);
+                        llvm::AllocaInst* tempSlot = makeCollectionSlot("tmp.own");
+                        builder.CreateStore(last, tempSlot);
+                        builder.CreateStore(llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(context)), owned->slot);
+                        if (tempScopeStack.empty()) tempScopeStack.push_back({});
+                        tempScopeStack.back().push_back({tempSlot, owned->type});
+                        tempSlotsOfValue[last] = {tempSlot};
+                    } else if (tail && !isTempCollection(last)) {
+                        std::set<std::string> origins;
+                        collectionOrigins(tail, origins);
+                        for (auto& origin : origins) {
+                            if (ownedHere(origin)) {
+                                Diag() << "frust: codegen error: this block's value borrows '" << origin
+                                       << "', which is freed when the block ends\n";
+                                hadCodegenError = true;
+                                sharedScopeStack.pop_back();
+                                ownScopeStack.pop_back();
+                                collectionScopeStack.pop_back();
+                                restoreNamedValueState();
+                                return nullptr;
+                            }
+                        }
+                    }
                     emitScopeDrops(sharedScopeStack.back(), skipName);
                     emitOwnScopeDrops(ownScopeStack.back(), skipName);
+                    dropCollectionFrame(collectionScopeStack.back());
                 }
                 sharedScopeStack.pop_back();
                 ownScopeStack.pop_back();
+                collectionScopeStack.pop_back();
                 restoreNamedValueState();
                 return last;
             }
@@ -2996,6 +3572,56 @@ private:
     }
 
     llvm::Value* compileAssign(const Expr& expr) {
+        // Assigning an Array/Vector (FrustLang#47): the target must own it; the new value must be ownable (new, a
+        // call's result, or an owned binding moved in); the old value is freed once the new one is in hand.
+        if (expr.lhs->kind == ExprKind::Identifier) {
+            const std::string& name = expr.lhs->text;
+            if (borrowedCollections.count(name)) {
+                Diag() << "frust: codegen error: cannot assign to '" << name << "' - it borrows an Array or Vector it doesn't own\n";
+                hadCodegenError = true;
+                return nullptr;
+            }
+            auto ownIt = ownedCollections.find(name);
+            if (ownIt != ownedCollections.end()) {
+                OwnedCollection owned = ownIt->second;
+                if (!owned.isMut) {
+                    Diag() << "frust: codegen error: cannot assign to immutable '" << name << "' (declare it `let mut`)\n";
+                    hadCodegenError = true;
+                    return nullptr;
+                }
+                if (expr.rhs->kind == ExprKind::Identifier && expr.rhs->text == name) return compileExpr(expr.rhs);  // x = x
+                if (hasLiveBorrowOf(name)) {
+                    Diag() << "frust: codegen error: cannot assign to '" << name << "' while a borrow of it is in scope\n";
+                    hadCodegenError = true;
+                    return nullptr;
+                }
+                llvm::Value* newVal = compileOwnedCollectionValue(expr.rhs, owned.type, "assigning to an Array or Vector");
+                if (!newVal) return nullptr;
+                dropCollectionSlot(owned.slot, owned.type);
+                builder.CreateStore(newVal, owned.slot);
+                movedCollectionSlots.erase(owned.slot);
+                return newVal;
+            }
+        }
+        if (expr.lhs->kind == ExprKind::Member) {
+            CollectionType fieldColl;
+            int fieldIsCollection = collectionTypeOf(inferMemberFieldType(*expr.lhs), fieldColl);
+            if (fieldIsCollection < 0) return nullptr;
+            if (fieldIsCollection == 1) {
+                const Expr& member = *expr.lhs;
+                auto typeName = inferStructTypeName(member.lhs);
+                auto& fieldIndex = structFieldIndex[*typeName];
+                llvm::StructType* structTy = structTypes[*typeName];
+                llvm::Value* basePtr = compileExpr(member.lhs);
+                if (!basePtr) return nullptr;
+                llvm::Value* newVal = compileOwnedCollectionValue(expr.rhs, fieldColl, "assigning to an Array or Vector field");
+                if (!newVal) return nullptr;
+                llvm::Value* fieldPtr = builder.CreateStructGEP(structTy, basePtr, fieldIndex[member.text]);
+                emitCollectionFree(builder.CreateLoad(llvm::PointerType::getUnqual(context), fieldPtr, member.text + ".old"), fieldColl);
+                builder.CreateStore(newVal, fieldPtr);
+                return newVal;
+            }
+        }
         if (expr.lhs->kind == ExprKind::Member) {
             const Expr& member = *expr.lhs;
             auto typeName = inferStructTypeName(member.lhs);
@@ -3368,11 +3994,33 @@ private:
                 Diag() << "frust: codegen error: struct '" << typeName << "' has no field '" << init.name << "'\n";
                 return false;
             }
-            auto* val = compileExpr(init.value);
+            // An Array/Vector field owns its value (FrustLang#47): new, a call's result, or an owned binding moved in.
+            CollectionType fieldColl;
+            const TypeExpr* fieldType = nullptr;
+            if (auto typesIt = structFieldTypes.find(typeName); typesIt != structFieldTypes.end()) {
+                if (auto ftIt = typesIt->second.find(init.name); ftIt != typesIt->second.end()) fieldType = ftIt->second;
+            }
+            int fieldIsCollection = collectionTypeOf(fieldType, fieldColl);
+            if (fieldIsCollection < 0) return false;
+            auto* val = fieldIsCollection == 1
+                ? compileOwnedCollectionValue(init.value, fieldColl, "an Array or Vector struct field")
+                : compileExpr(init.value);
             if (!val) return false;
             val = coerceToType(val, structTy->getElementType(fieldIt->second));
             llvm::Value* fieldPtr = builder.CreateStructGEP(structTy, basePtr, fieldIt->second);
             builder.CreateStore(val, fieldPtr);
+        }
+        // Array/Vector fields left out of the literal start empty (null), so freeing the struct frees nothing there.
+        if (auto typesIt = structFieldTypes.find(typeName); typesIt != structFieldTypes.end()) {
+            for (auto& [fieldName, fieldType] : typesIt->second) {
+                if (!fieldType || fieldType->isRawPointer || !isCollectionTypeName(fieldType->name)) continue;
+                bool given = false;
+                for (auto& init : expr.fields) if (init.name == fieldName) { given = true; break; }
+                auto idxIt = fieldIndex.find(fieldName);
+                if (given || idxIt == fieldIndex.end()) continue;
+                builder.CreateStore(llvm::ConstantPointerNull::get(llvm::PointerType::getUnqual(context)),
+                                    builder.CreateStructGEP(structTy, basePtr, idxIt->second));
+            }
         }
         // Fields not present in the literal are left uninitialized (no
         // default-value story exists yet) - fine for v1, matches "no
@@ -4443,12 +5091,18 @@ private:
         bool hasElse = expr.elseExpr != nullptr;
         builder.CreateCondBr(condV, thenBB, hasElse ? elseBB : mergeBB);
         
+        // A collection moved in either branch is moved after the if (FrustLang#47; the slot itself says at run time).
+        auto movedBefore = movedCollectionSlots;
+        std::set<llvm::AllocaInst*> movedAfter;
+
         // Emit Then Block
         builder.SetInsertPoint(thenBB);
         llvm::Value* thenV = compileExpr(expr.lhs);
         if (!thenV) return nullptr;
         
         bool thenTerminated = blockTerminated;
+        if (!thenTerminated) movedAfter.insert(movedCollectionSlots.begin(), movedCollectionSlots.end());
+        movedCollectionSlots = movedBefore;
         if (!thenTerminated) builder.CreateBr(mergeBB);
         thenBB = builder.GetInsertBlock();
         blockTerminated = false;
@@ -4465,7 +5119,11 @@ private:
             if (!elseTerminated) builder.CreateBr(mergeBB);
             elseBB = builder.GetInsertBlock();
             blockTerminated = false;
+            if (!elseTerminated) movedAfter.insert(movedCollectionSlots.begin(), movedCollectionSlots.end());
+        } else {
+            movedAfter.insert(movedBefore.begin(), movedBefore.end());
         }
+        movedCollectionSlots = (thenTerminated && (!hasElse || elseTerminated)) ? movedBefore : movedAfter;
         
         theFunction->insert(theFunction->end(), mergeBB);
         builder.SetInsertPoint(mergeBB);
@@ -4502,6 +5160,7 @@ private:
         llvm::PHINode* phi = builder.CreatePHI(mergeType, 2, "iftmp");
         phi->addIncoming(thenV, thenBB);
         phi->addIncoming(elseV, elseBB);
+        if (!mergeBranchTemps(phi, {thenV, elseV})) return nullptr;
         return phi;
     }
 
@@ -4679,6 +5338,8 @@ private:
         llvm::Function* theFunction = builder.GetInsertBlock()->getParent();
         llvm::BasicBlock* mergeBB = llvm::BasicBlock::Create(context, "match.end");
         std::vector<std::pair<llvm::Value*, llvm::BasicBlock*>> incoming;
+        auto movedBefore = movedCollectionSlots;
+        std::set<llvm::AllocaInst*> movedAfter;
 
         for (size_t i = 0; i < expr.matchArms.size(); ++i) {
             const MatchArm& arm = expr.matchArms[i];
@@ -4704,6 +5365,8 @@ private:
             llvm::Value* armV = compileExpr(arm.body);
             if (!armV) return nullptr;
             bool armTerminated = blockTerminated;
+            if (!armTerminated) movedAfter.insert(movedCollectionSlots.begin(), movedCollectionSlots.end());
+            movedCollectionSlots = movedBefore;
             if (!armTerminated) builder.CreateBr(mergeBB);
             llvm::BasicBlock* armEndBB = builder.GetInsertBlock();
             blockTerminated = false;
@@ -4738,6 +5401,7 @@ private:
 
         theFunction->insert(theFunction->end(), mergeBB);
         builder.SetInsertPoint(mergeBB);
+        if (!incoming.empty()) movedCollectionSlots = movedAfter;
 
         if (incoming.empty()) {
             // Every arm terminated (e.g. every arm ends in `return`) -
@@ -4770,7 +5434,9 @@ private:
         }
 
         llvm::PHINode* phi = builder.CreatePHI(mergeType, static_cast<unsigned>(incoming.size()), "matchtmp");
-        for (auto& inc : incoming) phi->addIncoming(inc.first, inc.second);
+        std::vector<llvm::Value*> armValues;
+        for (auto& inc : incoming) { phi->addIncoming(inc.first, inc.second); armValues.push_back(inc.first); }
+        if (!mergeBranchTemps(phi, armValues)) return nullptr;
         return phi;
     }
 
@@ -4784,8 +5450,9 @@ private:
         builder.CreateBr(condBB);
         builder.SetInsertPoint(condBB);
 
+        tempScopeStack.push_back({});
         llvm::Value* condV = compileExpr(expr.condExpr);
-        if (!condV) return nullptr;
+        if (!condV) { tempScopeStack.pop_back(); return nullptr; }
 
         // Convert condition to bool (i1)
         if (condV->getType()->isFloatingPointTy()) {
@@ -4793,6 +5460,7 @@ private:
         } else if (condV->getType()->isIntegerTy() && condV->getType()->getIntegerBitWidth() != 1) {
             condV = builder.CreateICmpNE(condV, llvm::ConstantInt::get(condV->getType(), 0), "ifcond");
         }
+        endConditionTemps();
 
         builder.CreateCondBr(condV, bodyBB, mergeBB);
 
@@ -4805,7 +5473,9 @@ private:
         loopStack.push_back({condBB, mergeBB});
         loopSharedScopeDepth.push_back(sharedScopeStack.size());
         loopOwnScopeDepth.push_back(ownScopeStack.size());
+        enterLoopCollections();
         llvm::Value* bodyV = compileExpr(expr.lhs);
+        leaveLoopCollections(!bodyV || blockTerminated);
         loopStack.pop_back();
         loopSharedScopeDepth.pop_back();
         loopOwnScopeDepth.pop_back();
@@ -4841,7 +5511,9 @@ private:
         loopStack.push_back({bodyBB, mergeBB});
         loopSharedScopeDepth.push_back(sharedScopeStack.size());
         loopOwnScopeDepth.push_back(ownScopeStack.size());
+        enterLoopCollections();
         llvm::Value* bodyV = compileExpr(expr.lhs);
+        leaveLoopCollections(!bodyV || blockTerminated);
         loopStack.pop_back();
         loopSharedScopeDepth.pop_back();
         loopOwnScopeDepth.pop_back();
@@ -4899,7 +5571,9 @@ private:
         loopStack.push_back({incrBB, mergeBB});
         loopSharedScopeDepth.push_back(sharedScopeStack.size());
         loopOwnScopeDepth.push_back(ownScopeStack.size());
+        enterLoopCollections();
         llvm::Value* bodyV = compileExpr(expr.lhs);
+        leaveLoopCollections(!bodyV || blockTerminated);
         loopStack.pop_back();
         loopSharedScopeDepth.pop_back();
         loopOwnScopeDepth.pop_back();
@@ -4943,6 +5617,7 @@ private:
         }
         dropSharedScopesSinceLoopEntry();
         dropOwnScopesSinceLoopEntry();
+        dropCollectionsSinceLoopEntry();
         builder.CreateBr(loopStack.back().second);
         blockTerminated = true;
         return llvm::ConstantFP::get(context, llvm::APFloat(0.0));
@@ -4956,6 +5631,7 @@ private:
         }
         dropSharedScopesSinceLoopEntry();
         dropOwnScopesSinceLoopEntry();
+        dropCollectionsSinceLoopEntry();
         builder.CreateBr(loopStack.back().first);
         blockTerminated = true;
         return llvm::ConstantFP::get(context, llvm::APFloat(0.0));
@@ -5016,6 +5692,19 @@ private:
         llvm::Value* newStrong = builder.CreateSub(strong, builder.getInt64(1));
         builder.CreateStore(newStrong, headerPtr);
         llvm::Value* strongIsZero = builder.CreateICmpEQ(newStrong, builder.getInt64(0));
+        // The last strong reference frees the struct's Array/Vector fields even if weak references keep the block
+        // itself alive (they can no longer reach the fields: upgrade() fails once strongCount is 0).
+        if (auto typeIt = namedValueStructType.find(name);
+            typeIt != namedValueStructType.end() && structHasCollectionFields(typeIt->second)) {
+            llvm::Function* fieldsFn = builder.GetInsertBlock()->getParent();
+            llvm::BasicBlock* fieldsBB = llvm::BasicBlock::Create(context, "shared.fields", fieldsFn);
+            llvm::BasicBlock* fieldsDoneBB = llvm::BasicBlock::Create(context, "shared.fields.done", fieldsFn);
+            builder.CreateCondBr(strongIsZero, fieldsBB, fieldsDoneBB);
+            builder.SetInsertPoint(fieldsBB);
+            emitStructCollectionFieldFrees(payloadPtr, typeIt->second);
+            builder.CreateBr(fieldsDoneBB);
+            builder.SetInsertPoint(fieldsDoneBB);
+        }
         llvm::Value* weakCountPtr = sharedWeakCountPtr(headerPtr);
         llvm::Value* weak = builder.CreateLoad(i64Ty, weakCountPtr, name + ".weak");
         llvm::Value* weakIsZero = builder.CreateICmpEQ(weak, builder.getInt64(0));
@@ -5072,6 +5761,8 @@ private:
     void dropOwnLocal(const std::string& name) {
         auto it = namedValues.find(name);
         if (it == namedValues.end()) return;
+        if (auto typeIt = namedValueStructType.find(name); typeIt != namedValueStructType.end())
+            emitStructCollectionFieldFrees(it->second, typeIt->second);
         llvm::FunctionCallee freeFn = module.getOrInsertFunction("free",
             llvm::FunctionType::get(llvm::Type::getVoidTy(context), {llvm::PointerType::getUnqual(context)}, false));
         builder.CreateCall(freeFn, {it->second});
@@ -5516,6 +6207,16 @@ private:
         std::set<std::string> seen;
         std::vector<std::string> captured;
         collectFreeVariables(expr.lhs, paramNames, seen, captured);
+        // A closure can outlive the scope it was made in, so it can't hold a borrow of an Array or Vector, and it
+        // can't own one either (nothing frees a closure's environment) - FrustLang#47.
+        for (auto& name : captured) {
+            if (ownedCollections.count(name) || borrowedCollections.count(name)) {
+                Diag() << "frust: codegen error: a closure can't capture the Array or Vector '" << name
+                       << "' - pass it to the closure as a parameter instead\n";
+                hadCodegenError = true;
+                return nullptr;
+            }
+        }
 
         std::vector<llvm::Type*> capturedTypes;
         for (auto& name : captured) capturedTypes.push_back(namedValues[name]->getType());
@@ -5599,6 +6300,12 @@ private:
         loopSharedScopeDepth.clear();
         ownScopeStack.clear();
         loopOwnScopeDepth.clear();
+        CollectionStateScope collectionState(*this);
+        if (!beginCollectionFunction(expr.typeAnnotation, expr.params)) {
+            restoreState();
+            trampolineFn->eraseFromParent();
+            return nullptr;
+        }
 
         llvm::BasicBlock* bb = llvm::BasicBlock::Create(context, "entry", trampolineFn);
         builder.SetInsertPoint(bb);
@@ -5640,6 +6347,7 @@ private:
         }
 
         llvm::Value* result = compileExpr(expr.lhs);
+        if (!blockTerminated && result && !endCollectionFunction(result)) result = nullptr;
         if (!blockTerminated) {
             if (retType->isVoidTy()) {
                 builder.CreateRetVoid();
@@ -5713,6 +6421,14 @@ public:
         llvm::Type* declaredRetType = fn.returnType ? resolveType(fn.returnType) : llvm::Type::getVoidTy(context);
         llvm::Type* retType = isCoro ? llvm::PointerType::getUnqual(context) : declaredRetType;
 
+        if (fn.isExtern) {
+            CollectionType hostReturn;
+            if (collectionTypeOf(fn.returnType, hostReturn) != 0) {
+                Diag() << "frust: codegen error: host function '" << fn.name << "' can't return an Array or Vector - "
+                       << "FRust only owns collections it creates; have the host fill one passed in instead\n";
+                hadCodegenError = true;
+            }
+        }
         llvm::FunctionType* ft = llvm::FunctionType::get(retType, paramTypes, false);
         llvm::Function* llvmFn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, llvmName, module);
                 // Was unconditional - marked every function as a presplit
@@ -5761,6 +6477,11 @@ public:
         loopSharedScopeDepth.clear();
         ownScopeStack.clear();
         loopOwnScopeDepth.clear();
+        CollectionStateScope collectionState(*this);
+        if (!beginCollectionFunction(fn.returnType, fn.params)) {
+            currentFnRetType = prevFnRetType;
+            return nullptr;
+        }
 
         auto argIt = llvmFn->args().begin();
         if (fn.isMethod) {
@@ -5848,6 +6569,7 @@ public:
         }
 
         llvm::Value* result = compileExpr(fn.body);
+        if (!blockTerminated && result && !endCollectionFunction(result)) result = nullptr;
 
         if (!blockTerminated) {
             if (isCoro) {
@@ -5963,8 +6685,11 @@ public:
         loopSharedScopeDepth.clear();
         ownScopeStack.clear();
         loopOwnScopeDepth.clear();
+        CollectionStateScope collectionState(*this);
+        beginCollectionFunction(nullptr, {});
 
         llvm::Value* result = compileExpr(body);
+        if (!blockTerminated && result) endCollectionFunction(result);
         currentFnRetType = prevFnRetType;
         if (!blockTerminated) {
             if (!result) {
