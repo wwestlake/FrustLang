@@ -232,6 +232,20 @@ FRUST_PLUGIN_HOST_API void frust_plugin_host_set_application_identity(const char
 FRUST_PLUGIN_HOST_API const char* frust_plugin_host_application_identity(void);
 
 // -----------------------------------------------------------------------
+// JIT optimization & compiled-code caching controls.
+// Optimization defaults to level 2 (-O2, with debug tick instrumentation
+// omitted). Set level 0 for unoptimized (-O0) execution (or override via
+// FRUST_JIT_OPT=0|2). In-memory compiled-object caching is active by
+// default; pass a writable directory to frust_plugin_host_set_cache_dir
+// (or set FRUST_JIT_CACHE_DIR) to also persist compiled native objects
+// across process launches keyed by AST content hash and target triple.
+// -----------------------------------------------------------------------
+FRUST_PLUGIN_HOST_API void frust_plugin_host_set_optimization_level(int32_t level);
+FRUST_PLUGIN_HOST_API int32_t frust_plugin_host_optimization_level(void);
+FRUST_PLUGIN_HOST_API void frust_plugin_host_set_cache_dir(const char* cacheDir);
+FRUST_PLUGIN_HOST_API void frust_plugin_host_clear_cache(void);
+
+// -----------------------------------------------------------------------
 // Lifecycle convenience wrappers - a RECOMMENDED, NOT ENFORCED, naming
 // convention for plugins that want one: `on_init() -> i64`,
 // `on_event(id: i64, arg: i64) -> i64`, `on_unload() -> i64`. This

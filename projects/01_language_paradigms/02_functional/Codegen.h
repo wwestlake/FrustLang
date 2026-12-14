@@ -29,6 +29,7 @@
 #include <llvm/IR/Intrinsics.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cstdlib>
 #include <iostream>
 #include <optional>
 #include <set>
@@ -56,9 +57,16 @@ inline bool hasPerform(const Expr* expr) {
 class Codegen {
 public:
     std::string currentNamespace;
+    bool emitDebugTicks = false;
 public:
     Codegen(llvm::LLVMContext& ctx, llvm::Module& mod)
-        : context(ctx), module(mod), builder(ctx) {}
+        : context(ctx), module(mod), builder(ctx) {
+        if (const char* env = std::getenv("FRUST_DEBUG_TICKS")) {
+            emitDebugTicks = (env[0] == '1' || env[0] == 't' || env[0] == 'T');
+        }
+    }
+
+    void setEmitDebugTicks(bool enabled) { emitDebugTicks = enabled; }
 
     // Pre-binds `name` to a constant f64 value before compiling - how the
     // REPL replays previously-`let`-bound variables into each new,
@@ -2266,7 +2274,7 @@ private:
     llvm::Value* compileExpr(const Expr* expr) {
         if (!expr) return nullptr;
 
-        if (expr->loc.line > 0 && !blockTerminated) {
+        if (emitDebugTicks && expr->loc.line > 0 && !blockTerminated) {
             llvm::FunctionCallee dbgTickFn = module.getOrInsertFunction(
                 "frust_dbg_tick",
                 llvm::FunctionType::get(builder.getVoidTy(), {builder.getInt32Ty(), builder.getInt32Ty()}, false)

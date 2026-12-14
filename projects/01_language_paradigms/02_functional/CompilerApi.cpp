@@ -326,6 +326,7 @@ CompileResult Compile(const CompileRequest& request) {
     }
 
     llvm::TargetOptions options;
+    options.AllowFPOpFusion = llvm::FPOpFusion::Strict;
     std::unique_ptr<llvm::TargetMachine> machine(
         target->createTargetMachine(triple, "generic", "", options, std::optional<llvm::Reloc::Model>()));
     if (!machine) {

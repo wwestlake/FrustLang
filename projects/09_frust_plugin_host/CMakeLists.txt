@@ -25,6 +25,7 @@ llvm_map_components_to_libnames(FRUST_PLUGIN_HOST_LLVM_LIBS
     Core
     ExecutionEngine
     OrcJIT
+    Passes
     Support
     native
     nativecodegen
