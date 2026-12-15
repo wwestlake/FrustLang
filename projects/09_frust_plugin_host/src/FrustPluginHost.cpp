@@ -8,6 +8,10 @@
 #include "frust_plugin_host/FrustPluginManifest.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <iostream>
 #include <map>
@@ -29,10 +33,17 @@
 #include "parser.hpp"
 
 #include <llvm/ExecutionEngine/Orc/Core.h>
+#include <llvm/ExecutionEngine/Orc/CompileUtils.h>
+#include <llvm/ExecutionEngine/Orc/JITTargetMachineBuilder.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#include <llvm/IR/LegacyPassManager.h>
 #include <llvm/Object/ObjectFile.h>
+#include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
+#include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
 
 using namespace frust;
@@ -40,6 +51,12 @@ using namespace frust;
 struct FrustPluginHandleImpl; // full definition below; only a pointer is needed as a map key here
 
 namespace {
+
+struct CachedPluginObject {
+    std::string manifestJson;
+    std::string nodeReflectionJson;
+    std::vector<char> objectBytes;
+};
 
 // Everything here is process-wide by design (see header: the host-
 // function registry and the underlying LLJIT are shared across every
@@ -51,6 +68,13 @@ struct HostState {
     uint64_t nextPluginId = 0;
     bool initAttempted = false;
     std::unordered_map<std::string, void*> registeredHostFunctions;
+
+    // Optimization level (0 = -O0, 2 = -O2 default) and compiled-code cache.
+    int32_t optLevel = 2;
+    bool cacheEnabled = true;
+    std::string cacheDir;
+    std::string targetTriple;
+    std::unordered_map<std::string, CachedPluginObject> compiledCache;
 
     // This host's own declared identity - see
     // frust_plugin_host_set_application_identity's header doc. Process-
@@ -88,6 +112,20 @@ struct HostState {
     // plugin's own pointer, not unconditionally by name.
     std::unordered_map<FrustPluginHandleImpl*, std::vector<std::pair<std::string, void*>>> servicesByPlugin;
 
+    HostState() {
+        if (const char* optEnv = std::getenv("FRUST_JIT_OPT")) {
+            if (optEnv[0] == '0') optLevel = 0;
+            else if (optEnv[0] == '1') optLevel = 1;
+            else if (optEnv[0] == '2' || optEnv[0] == '3') optLevel = 2;
+        }
+        if (const char* cacheEnv = std::getenv("FRUST_JIT_CACHE")) {
+            if (cacheEnv[0] == '0' || cacheEnv[0] == 'f' || cacheEnv[0] == 'F') cacheEnabled = false;
+        }
+        if (const char* dirEnv = std::getenv("FRUST_JIT_CACHE_DIR")) {
+            cacheDir = dirEnv;
+        }
+    }
+
     // Called with `mutex` already held.
     bool ensureInit() {
         if (jit) return true;
@@ -98,12 +136,22 @@ struct HostState {
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
 
-        auto jitOrErr = llvm::orc::LLJITBuilder().create();
+        llvm::orc::LLJITBuilder builder;
+        if (auto jtmbOrErr = llvm::orc::JITTargetMachineBuilder::detectHost()) {
+            jtmbOrErr->getOptions().AllowFPOpFusion = llvm::FPOpFusion::Strict;
+            jtmbOrErr->setCodeGenOptLevel(optLevel >= 2 ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None);
+            builder.setJITTargetMachineBuilder(std::move(*jtmbOrErr));
+        } else {
+            llvm::consumeError(jtmbOrErr.takeError());
+        }
+
+        auto jitOrErr = builder.create();
         if (!jitOrErr) {
             std::cerr << "frust_plugin_host: JIT init failed: " << llvm::toString(jitOrErr.takeError()) << "\n";
             return false;
         }
         jit = std::move(*jitOrErr);
+        targetTriple = jit->getTargetTriple().str();
 
         // A dedicated JITDylib for host-registered functions (see
         // frust_plugin_register_host_function) plus process-exported
@@ -185,13 +233,24 @@ std::string ParentDirOf(const std::string& path) {
 // releases it before returning either way - callers do their own
 // manifest-reading work outside any lock, same reasoning as before
 // (IsCompatible()'s dependents take that same lock themselves).
+bool DebugTicksRequested();
+std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgTicks, const std::string& triple);
+bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out);
+
 bool CompilePluginModule(const std::string& path,
                           std::unique_ptr<llvm::LLVMContext>& outContext,
                           std::unique_ptr<llvm::Module>& outModule,
-                          std::string& outAstHash) {
+                          std::string& outAstHash,
+                          CachedPluginObject* outCached = nullptr) {
     auto& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (!s.ensureInit()) return false;
+    int32_t optLevel = 2;
+    std::string triple;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.ensureInit()) return false;
+        optLevel = s.optLevel;
+        triple = s.targetTriple;
+    }
 
     // The path-based load reads through the host's file reader (frust::SetFileReader). The plugin
     // host itself opens no file: a host that never installs a reader can only load from source text.
@@ -229,10 +288,19 @@ bool CompilePluginModule(const std::string& path,
     }
 
     outAstHash = computeAstHash(*prog);
+    const bool dbgTicks = DebugTicksRequested();
+    if (outCached != nullptr) {
+        const std::string cacheKey = MakeCacheKey(outAstHash, optLevel, dbgTicks, triple);
+        if (TryLoadCacheEntry(cacheKey, *outCached)) {
+            return true;
+        }
+    }
+
     outContext = std::make_unique<llvm::LLVMContext>();
     outModule = std::make_unique<llvm::Module>(path, *outContext);
 
     Codegen codegen(*outContext, *outModule);
+    codegen.setEmitDebugTicks(dbgTicks);
     if (!codegen.compileProgram(*prog)) {
         reportError("codegen failed for '" + path + "'");
         return false;
@@ -269,25 +337,16 @@ llvm::GlobalVariable* FindNodeReflectionGlobal(llvm::Module& module) {
     return (gv && gv->hasInitializer()) ? gv : nullptr;
 }
 
-bool MergeNodeReflection(frust_plugin_host::PluginManifest& manifest, llvm::Module& module, const std::string& context) {
-    // A node descriptor is executable-language reflection, not a second
-    // source of truth hidden in manifest JSON. Keeping this strict prevents a
-    // palette signature from drifting away from the FRust function it claims
-    // to call. The PluginManifest transport field remains the host ABI, but
-    // this load path is its sole producer.
+bool MergeNodeReflectionJson(frust_plugin_host::PluginManifest& manifest,
+                             const std::string& reflection,
+                             const std::string& context) {
     if (!manifest.nodeLibraries.empty()) {
         reportError("manifest '" + context + "' declares nodeLibraries directly; declare FRust 'node' functions instead");
         return false;
     }
-    auto* reflectionGV = FindNodeReflectionGlobal(module);
-    if (reflectionGV == nullptr) return true;
-    const auto reflection = ExtractManifestString(*reflectionGV);
-    if (!reflection) {
-        reportError("malformed node reflection constant in '" + context + "'");
-        return false;
-    }
+    if (reflection.empty()) return true;
     juce::var value;
-    const auto result = juce::JSON::parse(*reflection, value);
+    const auto result = juce::JSON::parse(reflection, value);
     if (result.failed() || !value.isObject()) {
         reportError("invalid compiler-generated node reflection in '" + context + "'");
         return false;
@@ -304,11 +363,168 @@ bool MergeNodeReflection(frust_plugin_host::PluginManifest& manifest, llvm::Modu
     descriptor->setProperty("description", "Compiler-reflected FRust node library.");
     descriptor->setProperty("target", "behavior");
     juce::Array<juce::var> sourceModules;
-    for (const auto& module : manifest.nodeSourceModules) sourceModules.add(juce::String(module));
+    for (const auto& mod : manifest.nodeSourceModules) sourceModules.add(juce::String(mod));
     descriptor->setProperty("sourceModules", sourceModules);
     descriptor->setProperty("nodes", nodes);
     manifest.nodeLibraries.push_back({ manifest.name + ".nodes", juce::JSON::toString(juce::var(descriptor.get()), true).toStdString() });
     return true;
+}
+
+bool MergeNodeReflection(frust_plugin_host::PluginManifest& manifest, llvm::Module& module, const std::string& context) {
+    if (!manifest.nodeLibraries.empty()) {
+        reportError("manifest '" + context + "' declares nodeLibraries directly; declare FRust 'node' functions instead");
+        return false;
+    }
+    auto* reflectionGV = FindNodeReflectionGlobal(module);
+    if (reflectionGV == nullptr) return true;
+    const auto reflection = ExtractManifestString(*reflectionGV);
+    if (!reflection) {
+        reportError("malformed node reflection constant in '" + context + "'");
+        return false;
+    }
+    return MergeNodeReflectionJson(manifest, *reflection, context);
+}
+
+void OptimisePluginModule(llvm::Module& module, int32_t optLevel) {
+    if (optLevel <= 0) return;
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+
+    llvm::PassBuilder PB;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    const auto level = (optLevel == 1) ? llvm::OptimizationLevel::O1 : llvm::OptimizationLevel::O2;
+    llvm::ModulePassManager MPM = PB.buildPerModuleDefaultPipeline(level);
+    MPM.run(module, MAM);
+}
+
+bool EmitNativeObject(llvm::orc::LLJIT& jit, llvm::Module& module, std::vector<char>& outBytes) {
+    module.setDataLayout(jit.getDataLayout());
+    module.setTargetTriple(jit.getTargetTriple().str());
+    auto objOrErr = jit.getIRCompileLayer().getCompiler()(module);
+    if (!objOrErr) {
+        llvm::consumeError(objOrErr.takeError());
+        return false;
+    }
+    const auto buf = (*objOrErr)->getBuffer();
+    if (buf.empty()) return false;
+    outBytes.assign(buf.begin(), buf.end());
+    return true;
+}
+
+bool DebugTicksRequested() {
+    if (const char* env = std::getenv("FRUST_DEBUG_TICKS")) {
+        return env[0] == '1' || env[0] == 't' || env[0] == 'T';
+    }
+    return false;
+}
+
+std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgTicks, const std::string& triple) {
+    std::string cleanTriple;
+    cleanTriple.reserve(triple.size());
+    for (unsigned char c : triple) {
+        cleanTriple.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
+    }
+    return "v1_" + astHash + "_o" + std::to_string(optLevel) + "_d" + (dbgTicks ? "1" : "0") + "_" + cleanTriple;
+}
+
+bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
+    auto& s = state();
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.cacheEnabled) return false;
+        if (auto it = s.compiledCache.find(cacheKey); it != s.compiledCache.end()) {
+            out = it->second;
+            return true;
+        }
+        dir = s.cacheDir;
+    }
+    if (dir.empty()) return false;
+
+    std::error_code ec;
+    const auto metaPath = std::filesystem::path(dir) / (cacheKey + ".fmeta.json");
+    const auto objPath = std::filesystem::path(dir) / (cacheKey + ".fobj");
+    if (!std::filesystem::is_regular_file(metaPath, ec) || !std::filesystem::is_regular_file(objPath, ec))
+        return false;
+
+    std::ifstream metaIn(metaPath, std::ios::binary);
+    std::ifstream objIn(objPath, std::ios::binary);
+    if (!metaIn || !objIn) return false;
+
+    std::ostringstream metaBuf;
+    metaBuf << metaIn.rdbuf();
+    juce::var metaVar;
+    if (juce::JSON::parse(metaBuf.str(), metaVar).failed() || !metaVar.isObject()) return false;
+    auto* obj = metaVar.getDynamicObject();
+    if (!obj || static_cast<int>(obj->getProperty("version")) != 1) return false;
+
+    std::vector<char> bytes((std::istreambuf_iterator<char>(objIn)), std::istreambuf_iterator<char>());
+    if (bytes.empty()) return false;
+
+    out.manifestJson = obj->getProperty("manifest").toString().toStdString();
+    out.nodeReflectionJson = obj->getProperty("nodeReflection").toString().toStdString();
+    out.objectBytes = std::move(bytes);
+    if (out.manifestJson.empty()) return false;
+
+    std::lock_guard<std::mutex> lock(s.mutex);
+    if (s.cacheEnabled) s.compiledCache[cacheKey] = out;
+    return true;
+}
+
+void SaveCacheEntry(const std::string& cacheKey, const CachedPluginObject& entry) {
+    auto& s = state();
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.cacheEnabled) return;
+        s.compiledCache[cacheKey] = entry;
+        dir = s.cacheDir;
+    }
+    if (dir.empty()) return;
+
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+
+    const auto metaPath = std::filesystem::path(dir) / (cacheKey + ".fmeta.json");
+    const auto objPath = std::filesystem::path(dir) / (cacheKey + ".fobj");
+    const auto metaTmp = std::filesystem::path(dir) / (cacheKey + ".fmeta.json.tmp");
+    const auto objTmp = std::filesystem::path(dir) / (cacheKey + ".fobj.tmp");
+
+    {
+        std::ofstream objOut(objTmp, std::ios::binary | std::ios::trunc);
+        if (!objOut) return;
+        objOut.write(entry.objectBytes.data(), static_cast<std::streamsize>(entry.objectBytes.size()));
+        if (!objOut) return;
+    }
+    {
+        juce::DynamicObject::Ptr meta(new juce::DynamicObject());
+        meta->setProperty("version", 1);
+        meta->setProperty("manifest", juce::String(entry.manifestJson));
+        meta->setProperty("nodeReflection", juce::String(entry.nodeReflectionJson));
+        std::ofstream metaOut(metaTmp, std::ios::binary | std::ios::trunc);
+        if (!metaOut) return;
+        const auto text = juce::JSON::toString(juce::var(meta.get()), true).toStdString();
+        metaOut.write(text.data(), static_cast<std::streamsize>(text.size()));
+        if (!metaOut) return;
+    }
+    std::filesystem::rename(objTmp, objPath, ec);
+    if (ec) {
+        std::filesystem::remove(objTmp, ec);
+        std::filesystem::remove(metaTmp, ec);
+        return;
+    }
+    std::filesystem::rename(metaTmp, metaPath, ec);
+    if (ec) {
+        std::filesystem::remove(metaTmp, ec);
+    }
 }
 
 // Same as CompilePluginModule, but the source is TEXT the host handed over
@@ -319,10 +535,17 @@ bool MergeNodeReflection(frust_plugin_host::PluginManifest& manifest, llvm::Modu
 bool CompilePluginSource(const frust::CompileRequest& request,
                          std::unique_ptr<llvm::LLVMContext>& outContext,
                          std::unique_ptr<llvm::Module>& outModule,
-                         std::string& outAstHash) {
+                         std::string& outAstHash,
+                         CachedPluginObject* outCached = nullptr) {
     auto& s = state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    if (!s.ensureInit()) return false;
+    int32_t optLevel = 2;
+    std::string triple;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!s.ensureInit()) return false;
+        optLevel = s.optLevel;
+        triple = s.targetTriple;
+    }
 
     const std::string& name = request.sources.front().name;
 
@@ -337,6 +560,14 @@ bool CompilePluginSource(const frust::CompileRequest& request,
     }
 
     outAstHash = computeAstHash(*prog);
+    const bool dbgTicks = DebugTicksRequested();
+    if (outCached != nullptr) {
+        const std::string cacheKey = MakeCacheKey(outAstHash, optLevel, dbgTicks, triple);
+        if (TryLoadCacheEntry(cacheKey, *outCached)) {
+            return true;
+        }
+    }
+
     outContext = std::make_unique<llvm::LLVMContext>();
     outModule = std::make_unique<llvm::Module>(name, *outContext);
 
@@ -345,6 +576,7 @@ bool CompilePluginSource(const frust::CompileRequest& request,
     {
         frust::DiagnosticCapture capture(codegenText);
         Codegen codegen(*outContext, *outModule);
+        codegen.setEmitDebugTicks(dbgTicks);
         codegenOk = codegen.compileProgram(*prog);
     }
     if (!codegenOk) {
@@ -383,48 +615,107 @@ struct FrustPluginHandleImpl {
     // got this far necessarily had one, already parsed and verified
     // compatible. See frust_plugin_get_manifest.
     frust_plugin_host::PluginManifest manifest;
+    std::unordered_map<std::string, void*> fnCache;
 };
 
-// Phases 2 and 3 of a load: read and check the embedded manifest, then link
-// the compiled module into the JIT. Shared by loading from a path and from
-// source text; `path` is the path or the name given for the source.
+// Phases 2 and 3 of a load: read and check the embedded manifest, optimize &
+// emit/cache native object code, then link into the JIT. Shared by loading
+// from a path and from source text; `path` is the path or the name given for
+// the source. When `cached` is already populated (cache hit), `module` is null
+// and codegen + LLVM optimization + backend codegen are skipped completely.
 static FrustPluginHandle LinkPlugin(const std::string& pathString,
                                     std::unique_ptr<llvm::LLVMContext> context,
                                     std::unique_ptr<llvm::Module> module,
-                                    const std::string& astHash) {
+                                    const std::string& astHash,
+                                    CachedPluginObject cached = {}) {
+    // Ensure Module is always destroyed before LLVMContext on every return path
+    // (MSVC tears down value parameters left-to-right).
+    struct ModuleFirstGuard {
+        std::unique_ptr<llvm::Module>& mod;
+        ~ModuleFirstGuard() { mod.reset(); }
+    } moduleGuard{module};
+
     auto& s = state();
     const char* path = pathString.c_str();
+    const bool fromCache = !cached.objectBytes.empty();
 
-    // Phase 2: NO MANIFEST, NO LOAD. Read the embedded manifest straight
-    // off the freshly-compiled module - before this module is ever
-    // linked into the JIT or a single instruction of it runs.
-    // Deliberately OUTSIDE s.mutex: frust_plugin_host::IsCompatible()
-    // calls both frust_plugin_host_application_identity() and
-    // frust_plugin_is_host_function_available(), which each take that
-    // same lock themselves.
-    auto* manifestGV = FindManifestGlobal(*module);
-    if (!manifestGV) {
-        reportError("refusing to load '" + std::string(path) + "': no embedded plugin manifest "
-            "(every plugin must declare its own 'manifest \"{ ... }\";' - see docs/17-Plugin-Automation-Layer.md)");
-        return nullptr;
-    }
-    auto manifestJson = ExtractManifestString(*manifestGV);
-    if (!manifestJson) {
-        reportError("refusing to load '" + std::string(path) + "': malformed embedded manifest constant");
-        return nullptr;
+    // Phase 2: NO MANIFEST, NO LOAD. Extract manifest and node reflection
+    // BEFORE running LLVM optimization passes (GlobalDCE removes unreferenced
+    // PrivateLinkage string globals). Deliberately OUTSIDE s.mutex because
+    // IsCompatible() acquires s.mutex internally.
+    std::string manifestJson;
+    std::string nodeReflectionJson;
+    if (fromCache) {
+        manifestJson = cached.manifestJson;
+        nodeReflectionJson = cached.nodeReflectionJson;
+    } else {
+        auto* manifestGV = FindManifestGlobal(*module);
+        if (!manifestGV) {
+            reportError("refusing to load '" + std::string(path) + "': no embedded plugin manifest "
+                "(every plugin must declare its own 'manifest \"{ ... }\";' - see docs/17-Plugin-Automation-Layer.md)");
+            return nullptr;
+        }
+        auto extracted = ExtractManifestString(*manifestGV);
+        if (!extracted) {
+            reportError("refusing to load '" + std::string(path) + "': malformed embedded manifest constant");
+            return nullptr;
+        }
+        manifestJson = std::move(*extracted);
+        if (auto* reflectionGV = FindNodeReflectionGlobal(*module)) {
+            auto refl = ExtractManifestString(*reflectionGV);
+            if (!refl) {
+                reportError("malformed node reflection constant in '" + std::string(path) + "'");
+                return nullptr;
+            }
+            nodeReflectionJson = std::move(*refl);
+        }
     }
 
-    auto parsedManifest = frust_plugin_host::ParseManifestJson(*manifestJson, path);
+    auto parsedManifest = frust_plugin_host::ParseManifestJson(manifestJson, path);
     if (!parsedManifest) {
         reportError("refusing to load '" + std::string(path) + "': embedded manifest failed to parse "
             "(see stderr above for the JSON error)");
         return nullptr;
     }
-    if (!MergeNodeReflection(*parsedManifest, *module, path)) return nullptr;
+    if (!MergeNodeReflectionJson(*parsedManifest, nodeReflectionJson, path)) return nullptr;
     if (!frust_plugin_host::IsCompatible(*parsedManifest)) {
         reportError("refusing to load '" + std::string(path) + "': " +
             frust_plugin_host::LastIncompatibilityReason());
         return nullptr;
+    }
+
+    int32_t optLevel = 2;
+    bool cacheEnabled = true;
+    std::string triple;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        optLevel = s.optLevel;
+        cacheEnabled = s.cacheEnabled;
+        triple = s.targetTriple;
+    }
+
+    // Optimize IR OUTSIDE s.mutex, then emit native object via LLJIT's own IRCompiler
+    // (guaranteed exact DataLayout, TargetTriple, RelocModel, and CodeModel match).
+    std::vector<char> objectBytes;
+    if (fromCache) {
+        objectBytes = std::move(cached.objectBytes);
+    } else {
+        OptimisePluginModule(*module, optLevel);
+        if (cacheEnabled) {
+            bool emitted = false;
+            {
+                std::lock_guard<std::mutex> lock(s.mutex);
+                if (s.jit) emitted = EmitNativeObject(*s.jit, *module, objectBytes);
+            }
+            if (emitted) {
+                CachedPluginObject entry;
+                entry.manifestJson = manifestJson;
+                entry.nodeReflectionJson = nodeReflectionJson;
+                entry.objectBytes = objectBytes;
+                const std::string cacheKey = MakeCacheKey(astHash, optLevel, DebugTicksRequested(), triple);
+                SaveCacheEntry(cacheKey, entry);
+            }
+        }
     }
 
     // Phase 3: compatible - actually link it into the JIT. s.ensureInit()
@@ -444,28 +735,55 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
     JD.setLinkOrder({{&JD, llvm::orc::JITDylibLookupFlags::MatchAllSymbols},
                      {s.hostDylib, llvm::orc::JITDylibLookupFlags::MatchAllSymbols}});
 
-    // The module compiles to machine code the first time any of its symbols is looked up, and that can take seconds. Do it
-    // here, while the plugin loads, so it never happens inside a host's first call (a game tick or a network pump).
-    std::string warmSymbol;
-    for (const auto& function : *module)
-        if (!function.isDeclaration()) { warmSymbol = function.getName().str(); break; }
-
-    llvm::orc::ThreadSafeContext tsc(std::move(context));
-    llvm::orc::ThreadSafeModule tsm(std::move(module), tsc);
-    if (auto err = s.jit->addIRModule(JD, std::move(tsm))) {
-        reportError("JIT module load failed for '" + std::string(path) + "': " + llvm::toString(std::move(err)));
-        if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) {
-            llvm::consumeError(std::move(rmErr));
+    bool linkedObject = false;
+    if (!objectBytes.empty()) {
+        auto memBuf = llvm::MemoryBuffer::getMemBufferCopy(
+            llvm::StringRef(objectBytes.data(), objectBytes.size()), pathString);
+        if (auto err = s.jit->addObjectFile(JD, std::move(memBuf))) {
+            if (fromCache) {
+                reportError("cached JIT object load failed for '" + std::string(path) + "': " + llvm::toString(std::move(err)));
+                if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) llvm::consumeError(std::move(rmErr));
+                return nullptr;
+            }
+            llvm::consumeError(std::move(err));
+        } else {
+            linkedObject = true;
+            // Always destroy Module before LLVMContext (MSVC tears down value
+            // parameters left-to-right, which would free context before module).
+            module.reset();
+            context.reset();
         }
-        return nullptr;
     }
 
-    if (!warmSymbol.empty()) {
-        auto warmed = s.jit->lookup(JD, warmSymbol);
-        if (!warmed) {
-            reportError("JIT compile failed for '" + std::string(path) + "': " + llvm::toString(warmed.takeError()));
+    if (!linkedObject) {
+        if (!module || !context) {
+            reportError("JIT module missing for '" + std::string(path) + "'");
             if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) llvm::consumeError(std::move(rmErr));
             return nullptr;
+        }
+        // The module compiles to machine code the first time any of its symbols is looked up, and that can take seconds. Do it
+        // here, while the plugin loads, so it never happens inside a host's first call (a game tick or a network pump).
+        std::string warmSymbol;
+        for (const auto& function : *module)
+            if (!function.isDeclaration()) { warmSymbol = function.getName().str(); break; }
+
+        llvm::orc::ThreadSafeContext tsc(std::move(context));
+        llvm::orc::ThreadSafeModule tsm(std::move(module), tsc);
+        if (auto err = s.jit->addIRModule(JD, std::move(tsm))) {
+            reportError("JIT module load failed for '" + std::string(path) + "': " + llvm::toString(std::move(err)));
+            if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) {
+                llvm::consumeError(std::move(rmErr));
+            }
+            return nullptr;
+        }
+
+        if (!warmSymbol.empty()) {
+            auto warmed = s.jit->lookup(JD, warmSymbol);
+            if (!warmed) {
+                reportError("JIT compile failed for '" + std::string(path) + "': " + llvm::toString(warmed.takeError()));
+                if (auto rmErr = s.jit->getExecutionSession().removeJITDylib(JD)) llvm::consumeError(std::move(rmErr));
+                return nullptr;
+            }
         }
     }
 
@@ -482,13 +800,14 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
 extern "C" {
 
 FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load(const char* path) {
-    // Phase 1: parse + codegen, into a fresh, not-yet-linked module.
+    // Phase 1: parse + (on cache miss) codegen into a fresh module.
     std::unique_ptr<llvm::LLVMContext> context;
     std::unique_ptr<llvm::Module> module;
     std::string astHash;
-    if (!CompilePluginModule(path, context, module, astHash)) return nullptr;
+    CachedPluginObject cached;
+    if (!CompilePluginModule(path, context, module, astHash, &cached)) return nullptr;
 
-    return LinkPlugin(path, std::move(context), std::move(module), astHash);
+    return LinkPlugin(path, std::move(context), std::move(module), astHash, std::move(cached));
 }
 
 FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load_source(const char* name,
@@ -750,17 +1069,23 @@ FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_reload(FrustPluginHandle ha
 }
 
 FRUST_PLUGIN_HOST_API void* frust_plugin_get_fn(FrustPluginHandle handle, const char* name) {
-    if (!handle) return nullptr;
+    if (!handle || !name) return nullptr;
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (!s.jit || !handle->dylib) return nullptr;
 
+    if (const auto cached = handle->fnCache.find(name); cached != handle->fnCache.end())
+        return cached->second;
+
     auto sym = s.jit->lookup(*handle->dylib, name);
     if (!sym) {
         llvm::consumeError(sym.takeError());
+        handle->fnCache.emplace(name, nullptr);
         return nullptr;
     }
-    return sym->toPtr<void*>();
+    void* ptr = sym->toPtr<void*>();
+    handle->fnCache.emplace(name, ptr);
+    return ptr;
 }
 
 FRUST_PLUGIN_HOST_API void frust_plugin_register_host_function(const char* name, void* fn_ptr) {
@@ -823,6 +1148,30 @@ FRUST_PLUGIN_HOST_API const char* frust_plugin_host_application_identity(void) {
     auto& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     return s.applicationId.c_str();
+}
+
+FRUST_PLUGIN_HOST_API void frust_plugin_host_set_optimization_level(int32_t level) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.optLevel = (level <= 0) ? 0 : (level == 1 ? 1 : 2);
+}
+
+FRUST_PLUGIN_HOST_API int32_t frust_plugin_host_optimization_level(void) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return s.optLevel;
+}
+
+FRUST_PLUGIN_HOST_API void frust_plugin_host_set_cache_dir(const char* cacheDir) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.cacheDir = cacheDir ? cacheDir : "";
+}
+
+FRUST_PLUGIN_HOST_API void frust_plugin_host_clear_cache(void) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.compiledCache.clear();
 }
 
 FRUST_PLUGIN_HOST_API int64_t frust_plugin_call_on_init(FrustPluginHandle handle) {
@@ -918,8 +1267,9 @@ FrustPluginHandle loadFromSource(const frust::CompileRequest& request) {
     std::unique_ptr<llvm::LLVMContext> context;
     std::unique_ptr<llvm::Module> module;
     std::string astHash;
-    if (!CompilePluginSource(request, context, module, astHash)) return nullptr;
-    return LinkPlugin(request.sources.front().name, std::move(context), std::move(module), astHash);
+    CachedPluginObject cached;
+    if (!CompilePluginSource(request, context, module, astHash, &cached)) return nullptr;
+    return LinkPlugin(request.sources.front().name, std::move(context), std::move(module), astHash, std::move(cached));
 }
 
 FrustPluginHandle loadFromEnvironment(frust::HostEnvironment& env, const frust::FileCompileRequest& request) {
@@ -938,12 +1288,13 @@ FrustPluginHandle reloadFromSource(FrustPluginHandle handle, const frust::Compil
     frust::CompileRequest named = request;
     named.sources.front().name = name;
 
-    // Same "nothing structurally changed" shortcut as frust_plugin_reload.
+    // Same "nothing structurally changed" shortcut as frust_plugin_reload,
+    // parsing + AST-hashing only without paying for Codegen/LLVM passes.
     {
-        std::unique_ptr<llvm::LLVMContext> context;
-        std::unique_ptr<llvm::Module> module;
-        std::string newHash;
-        if (CompilePluginSource(named, context, module, newHash)) {
+        AstArena arena;
+        frust::CompileResult front;
+        if (Program* prog = frust::BuildProgram(named, arena, front)) {
+            const std::string newHash = computeAstHash(*prog);
             auto& s = state();
             std::lock_guard<std::mutex> lock(s.mutex);
             const auto it = s.lastAstHashByPath.find(name);
