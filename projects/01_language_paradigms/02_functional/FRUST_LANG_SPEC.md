@@ -172,6 +172,59 @@ pub unsafe fn write_hardware_register(address: usize, value: u32) = {
 | **OS Kernel & MMIO** | `*const T`, `*mut T` in `unsafe` | Raw pointers `T*` | Built-in `raw* T` |
 | **Cycle Prevention** | `Weak<T>` | `std::weak_ptr<T>` | Built-in `weak T` |
 
+### 2.5 Array and Vector ownership
+
+`Array<T, N>` and `Vector<T>` are heap allocations: an `Array` is one block of `N` elements, a `Vector` is a header
+`{ data, length, capacity }` plus its element block. FRust frees them by ownership, decided at compile time. There is
+no garbage collector and no reference count on a collection.
+
+**Owners.** A `let` binding owns its collection when the value is new (`Vector::new()`, `Array::new()`), the result of a
+call to a FRust function that returns one, or an owned binding moved into it. An owner frees its collection when its
+scope ends: the end of its block (so every iteration of a loop body), `return`, `break` and `continue` all free what
+they leave behind.
+
+**Moves.** `let b = a;`, `return a`, a block whose last expression is `a`, `x = a` and a struct field initializer
+`Holder { data: a }` move `a`. After a move, using `a` is a compile error. A move inside an `if` or `match` branch counts
+as a move after it. Moving a binding declared outside the loop you are in is an error (the next iteration would move it
+again); `return a` is allowed anywhere.
+
+**Borrows.** Passing a collection to a function lends it for the call: the callee can read it and write its elements,
+and nothing is freed. A parameter of type `Array`/`Vector` is a borrow. So is a `let` made from a parameter, a struct
+field, or another binding through a block, `if` or `match` (`let r = { a };`). A borrow:
+
+- is never freed by its binding;
+- can't be returned, moved, assigned to, stored in a struct field, or captured by a closure;
+- can't outlive what it borrows from: a block's value can't borrow a collection the block itself owns, and the owner
+  can't be moved or reassigned while a borrow of it is in scope.
+
+Element writes (`v[i] = x`, `v.push(x)`) are allowed through owners and borrows alike; mutation of elements is not an
+ownership change. `let mut` is needed only to assign a whole new collection to the binding.
+
+**Temporaries.** A call that returns a collection and is not taken by a `let`, `return`, assignment or struct field
+(`host_sum(make(4))`, `make(4);`, a `while` condition) owns a temporary that is freed when its statement ends, or each
+time a loop condition has been evaluated. An `if`/`match` whose branches each produce a new collection gives the `let`
+whichever ran; branches that mix new and borrowed collections are rejected.
+
+**Assignment.** `x = value` on an owned binding frees the old collection after the new value is in hand. `x = x` does
+nothing. The new value must be ownable (new, a call's result, or a moved binding).
+
+**Structs.** An `Array`/`Vector` field belongs to the struct. A field initializer must be ownable; fields left out of a
+literal start empty. Assigning a field frees the old value. The fields are freed when an `own` struct is dropped and when
+a `shared` struct's last strong reference goes (weak references can't reach them after that).
+
+**Elements.** Elements are plain values and never owners. A collection whose element type is itself `Array` or `Vector`
+is rejected. A collection of struct pointers holds the pointers only.
+
+**Host boundary.** Passing a collection to a host function lends it for the duration of the call. A host function must
+copy anything it keeps; it must not retain the pointer. Host functions can't return an `Array` or `Vector` (FRust only
+owns collections it creates); a host that produces data fills a collection the plugin passes in.
+
+**Closures** can't capture an `Array` or `Vector` (a closure can outlive its scope and nothing frees its environment);
+pass the collection as a parameter.
+
+Implementation (FrustLang#47): each owned binding and each temporary has a slot, an entry-block pointer initialized to
+null. A move, a take or a free stores null, so a value moved or created on only some paths is still freed exactly once.
+
 ---
 
 ## 3. REPL & Dynamic JIT Driver
