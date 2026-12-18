@@ -8,6 +8,17 @@ experiment among many - full commit history preserved via
 `git filter-repo`. Everything below carries forward from that repo's
 own hard-won `AGENTS.md`, adjusted for this repo now being Frust-only.
 
+## Standing Engineering Rule — VFS and External Resources (December 18, 2026)
+
+Issued by the Executive Director. It clarifies the storage and external-process rules; it does not replace them.
+
+- **Application and user-created data:** All original projects, authored assets, generated content and project data must remain within the Djehuti VFS unless explicitly exported.
+- **Third-party resources:** Libraries, model weights, dictionaries, dependencies and other supporting resources may reside on the conventional filesystem.
+- **Installation and vendoring:** External utilities, archive extractors, package managers and installation processes are permitted.
+- **Library integration:** External libraries must allow application data to be supplied and results recovered through interfaces compatible with our VFS architecture. Their own supporting resources are not subject to the VFS storage requirement.
+
+Do not interpret this policy as a blanket prohibition against filesystem access or external processes.
+
 ## Platform target - read this first
 
 **Windows only. No Linux/Unix/cross-platform consideration, ever, for
