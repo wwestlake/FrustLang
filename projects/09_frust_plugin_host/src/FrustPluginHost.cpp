@@ -8,6 +8,8 @@
 #include "frust_plugin_host/FrustPluginManifest.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
@@ -51,6 +53,23 @@ using namespace frust;
 struct FrustPluginHandleImpl; // full definition below; only a pointer is needed as a map key here
 
 namespace {
+
+// Process-wide cache counters, read through frust_plugin_host_cache_stats (test and diagnostics hook).
+struct CacheCounters {
+    std::atomic<uint64_t> compiles{0};      // codegen + native emit actually performed
+    std::atomic<uint64_t> diskHits{0};      // entry loaded from the persistent cache directory
+    std::atomic<uint64_t> memoryHits{0};    // entry served from the in-process cache
+    std::atomic<uint64_t> rejected{0};      // persistent entry found but unusable (corrupt, truncated, wrong version)
+    std::atomic<uint64_t> stores{0};        // entries written to the persistent cache directory
+};
+CacheCounters& cacheCounters() { static CacheCounters c; return c; }
+
+// FNV-1a 64: integrity check of the stored object (detects truncation and bit damage, not tampering).
+std::uint64_t ObjectChecksum(const std::vector<char>& bytes) {
+    std::uint64_t h = 1469598103934665603ull;
+    for (unsigned char c : bytes) { h ^= c; h *= 1099511628211ull; }
+    return h;
+}
 
 struct CachedPluginObject {
     std::string manifestJson;
@@ -236,6 +255,7 @@ std::string ParentDirOf(const std::string& path) {
 bool DebugTicksRequested();
 std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgTicks, const std::string& triple);
 bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out);
+void DiscardCacheEntry(const std::string& cacheKey);
 
 bool CompilePluginModule(const std::string& path,
                           std::unique_ptr<llvm::LLVMContext>& outContext,
@@ -431,7 +451,7 @@ std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgT
     for (unsigned char c : triple) {
         cleanTriple.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
     }
-    return "v1_" + astHash + "_o" + std::to_string(optLevel) + "_d" + (dbgTicks ? "1" : "0") + "_" + cleanTriple;
+    return "v2_" + astHash + "_o" + std::to_string(optLevel) + "_d" + (dbgTicks ? "1" : "0") + "_" + cleanTriple;
 }
 
 bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
@@ -442,6 +462,7 @@ bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
         if (!s.cacheEnabled) return false;
         if (auto it = s.compiledCache.find(cacheKey); it != s.compiledCache.end()) {
             out = it->second;
+            cacheCounters().memoryHits++;
             return true;
         }
         dir = s.cacheDir;
@@ -454,28 +475,56 @@ bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
     if (!std::filesystem::is_regular_file(metaPath, ec) || !std::filesystem::is_regular_file(objPath, ec))
         return false;
 
+    // From here on a present-but-unusable entry is deleted and reported as a miss, so the caller recompiles and
+    // rewrites it. A damaged cache file must never fail a plugin load.
+    auto reject = [&]() {
+        cacheCounters().rejected++;
+        std::error_code rmEc;
+        std::filesystem::remove(metaPath, rmEc);
+        std::filesystem::remove(objPath, rmEc);
+        return false;
+    };
+
     std::ifstream metaIn(metaPath, std::ios::binary);
     std::ifstream objIn(objPath, std::ios::binary);
-    if (!metaIn || !objIn) return false;
+    if (!metaIn || !objIn) return reject();
 
     std::ostringstream metaBuf;
     metaBuf << metaIn.rdbuf();
     juce::var metaVar;
-    if (juce::JSON::parse(metaBuf.str(), metaVar).failed() || !metaVar.isObject()) return false;
+    if (juce::JSON::parse(metaBuf.str(), metaVar).failed() || !metaVar.isObject()) return reject();
     auto* obj = metaVar.getDynamicObject();
-    if (!obj || static_cast<int>(obj->getProperty("version")) != 1) return false;
+    if (!obj || static_cast<int>(obj->getProperty("version")) != 2) return reject();
 
     std::vector<char> bytes((std::istreambuf_iterator<char>(objIn)), std::istreambuf_iterator<char>());
-    if (bytes.empty()) return false;
+    if (bytes.empty()) return reject();
+    if (static_cast<std::int64_t>(obj->getProperty("objectSize")) != static_cast<std::int64_t>(bytes.size())) return reject();
+    if (obj->getProperty("objectChecksum").toString().toStdString() != std::to_string(ObjectChecksum(bytes))) return reject();
 
     out.manifestJson = obj->getProperty("manifest").toString().toStdString();
     out.nodeReflectionJson = obj->getProperty("nodeReflection").toString().toStdString();
     out.objectBytes = std::move(bytes);
-    if (out.manifestJson.empty()) return false;
+    if (out.manifestJson.empty()) { out = {}; return reject(); }
 
+    cacheCounters().diskHits++;
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.cacheEnabled) s.compiledCache[cacheKey] = out;
     return true;
+}
+
+// Removes one entry from the in-process cache and the persistent directory.
+void DiscardCacheEntry(const std::string& cacheKey) {
+    auto& s = state();
+    std::string dir;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        s.compiledCache.erase(cacheKey);
+        dir = s.cacheDir;
+    }
+    if (dir.empty()) return;
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(dir) / (cacheKey + ".fmeta.json"), ec);
+    std::filesystem::remove(std::filesystem::path(dir) / (cacheKey + ".fobj"), ec);
 }
 
 void SaveCacheEntry(const std::string& cacheKey, const CachedPluginObject& entry) {
@@ -506,7 +555,9 @@ void SaveCacheEntry(const std::string& cacheKey, const CachedPluginObject& entry
     }
     {
         juce::DynamicObject::Ptr meta(new juce::DynamicObject());
-        meta->setProperty("version", 1);
+        meta->setProperty("version", 2);
+        meta->setProperty("objectSize", static_cast<juce::int64>(entry.objectBytes.size()));
+        meta->setProperty("objectChecksum", juce::String(std::to_string(ObjectChecksum(entry.objectBytes))));
         meta->setProperty("manifest", juce::String(entry.manifestJson));
         meta->setProperty("nodeReflection", juce::String(entry.nodeReflectionJson));
         std::ofstream metaOut(metaTmp, std::ios::binary | std::ios::trunc);
@@ -524,7 +575,9 @@ void SaveCacheEntry(const std::string& cacheKey, const CachedPluginObject& entry
     std::filesystem::rename(metaTmp, metaPath, ec);
     if (ec) {
         std::filesystem::remove(metaTmp, ec);
+        return;
     }
+    cacheCounters().stores++;
 }
 
 // Same as CompilePluginModule, but the source is TEXT the host handed over
@@ -700,6 +753,7 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
     if (fromCache) {
         objectBytes = std::move(cached.objectBytes);
     } else {
+        cacheCounters().compiles++;
         OptimisePluginModule(*module, optLevel);
         if (cacheEnabled) {
             bool emitted = false;
@@ -799,6 +853,16 @@ static FrustPluginHandle LinkPlugin(const std::string& pathString,
 
 extern "C" {
 
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_stats(uint64_t* compiles, uint64_t* diskHits, uint64_t* memoryHits,
+                                                         uint64_t* rejected, uint64_t* stores) {
+    auto& c = cacheCounters();
+    if (compiles) *compiles = c.compiles.load();
+    if (diskHits) *diskHits = c.diskHits.load();
+    if (memoryHits) *memoryHits = c.memoryHits.load();
+    if (rejected) *rejected = c.rejected.load();
+    if (stores) *stores = c.stores.load();
+}
+
 FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load(const char* path) {
     // Phase 1: parse + (on cache miss) codegen into a fresh module.
     std::unique_ptr<llvm::LLVMContext> context;
@@ -807,7 +871,20 @@ FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load(const char* path) {
     CachedPluginObject cached;
     if (!CompilePluginModule(path, context, module, astHash, &cached)) return nullptr;
 
-    return LinkPlugin(path, std::move(context), std::move(module), astHash, std::move(cached));
+    const bool usedCache = !cached.objectBytes.empty();
+    const std::string cacheKeyUsed = usedCache ? MakeCacheKey(astHash, state().optLevel, DebugTicksRequested(), state().targetTriple) : std::string();
+    FrustPluginHandle handle = LinkPlugin(path, std::move(context), std::move(module), astHash, std::move(cached));
+    if (!handle && usedCache) {
+        // A cached object that passed the checksum but still failed to link: discard it and compile from source once.
+        cacheCounters().rejected++;
+        DiscardCacheEntry(cacheKeyUsed);
+        std::unique_ptr<llvm::LLVMContext> context2;
+        std::unique_ptr<llvm::Module> module2;
+        std::string astHash2;
+        if (!CompilePluginModule(path, context2, module2, astHash2)) return nullptr;
+        return LinkPlugin(path, std::move(context2), std::move(module2), astHash2);
+    }
+    return handle;
 }
 
 FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load_source(const char* name,
@@ -1269,7 +1346,19 @@ FrustPluginHandle loadFromSource(const frust::CompileRequest& request) {
     std::string astHash;
     CachedPluginObject cached;
     if (!CompilePluginSource(request, context, module, astHash, &cached)) return nullptr;
-    return LinkPlugin(request.sources.front().name, std::move(context), std::move(module), astHash, std::move(cached));
+    const bool usedCache = !cached.objectBytes.empty();
+    const std::string cacheKeyUsed = usedCache ? MakeCacheKey(astHash, state().optLevel, DebugTicksRequested(), state().targetTriple) : std::string();
+    FrustPluginHandle handle = LinkPlugin(request.sources.front().name, std::move(context), std::move(module), astHash, std::move(cached));
+    if (!handle && usedCache) {
+        cacheCounters().rejected++;
+        DiscardCacheEntry(cacheKeyUsed);
+        std::unique_ptr<llvm::LLVMContext> context2;
+        std::unique_ptr<llvm::Module> module2;
+        std::string astHash2;
+        if (!CompilePluginSource(request, context2, module2, astHash2)) return nullptr;
+        return LinkPlugin(request.sources.front().name, std::move(context2), std::move(module2), astHash2);
+    }
+    return handle;
 }
 
 FrustPluginHandle loadFromEnvironment(frust::HostEnvironment& env, const frust::FileCompileRequest& request) {

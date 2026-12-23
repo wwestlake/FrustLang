@@ -244,6 +244,10 @@ FRUST_PLUGIN_HOST_API void frust_plugin_host_set_optimization_level(int32_t leve
 FRUST_PLUGIN_HOST_API int32_t frust_plugin_host_optimization_level(void);
 FRUST_PLUGIN_HOST_API void frust_plugin_host_set_cache_dir(const char* cacheDir);
 FRUST_PLUGIN_HOST_API void frust_plugin_host_clear_cache(void);
+// Process-lifetime cache counters: compiles (codegen + native emit), diskHits, memoryHits, rejected (unusable persistent
+// entries, deleted and recompiled), stores. Any pointer may be null.
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_stats(uint64_t* compiles, uint64_t* diskHits, uint64_t* memoryHits,
+                                                         uint64_t* rejected, uint64_t* stores);
 
 // -----------------------------------------------------------------------
 // Lifecycle convenience wrappers - a RECOMMENDED, NOT ENFORCED, naming
