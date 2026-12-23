@@ -19,6 +19,10 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
+#include <thread>
+#include <chrono>
+#include <condition_variable>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -445,6 +449,142 @@ bool DebugTicksRequested() {
     return false;
 }
 
+// ---- Persistent cache maintenance ---------------------------------------------------------------------------------
+// Entries are keyed by AST content hash, so editing a script leaves its old entry orphaned. An entry is "live" when this
+// process loaded or stored it; its file time is refreshed on use so a later process also sees it as recently used. An orphan
+// is an entry nobody has used for `maxAgeSeconds`, a legacy-format or half-written entry, or (when the directory is over
+// `maxBytes`) the least recently used entries. Live entries and anything younger than `graceSeconds` (a concurrent process's
+// fresh store, an in-flight write) are never removed. Maintenance runs once per process on a background thread.
+struct CacheRetention {
+    std::uint64_t maxBytes = 1024ull * 1024ull * 1024ull;
+    std::uint64_t maxAgeSeconds = 30ull * 24ull * 3600ull;
+    std::uint64_t graceSeconds = 600;
+};
+struct MaintenanceCounters {
+    std::atomic<uint64_t> runs{0}, removedEntries{0}, removedBytes{0}, keptEntries{0}, keptBytes{0};
+};
+MaintenanceCounters& maintenanceCounters() { static MaintenanceCounters c; return c; }
+
+std::mutex& liveKeysMutex() { static std::mutex m; return m; }
+std::set<std::string>& liveKeys() { static std::set<std::string> k; return k; }
+void MarkCacheKeyLive(const std::string& key) {
+    std::lock_guard<std::mutex> lock(liveKeysMutex());
+    liveKeys().insert(key);
+}
+
+CacheRetention RetentionFromEnvironment() {
+    CacheRetention r;
+    if (const char* v = std::getenv("FRUST_JIT_CACHE_MAX_MB")) { const long long mb = std::atoll(v); if (mb > 0) r.maxBytes = static_cast<std::uint64_t>(mb) * 1024ull * 1024ull; }
+    if (const char* v = std::getenv("FRUST_JIT_CACHE_MAX_AGE_DAYS")) { const long long d = std::atoll(v); if (d > 0) r.maxAgeSeconds = static_cast<std::uint64_t>(d) * 24ull * 3600ull; }
+    return r;
+}
+
+// Refreshes an entry's use time (at most hourly per entry, so a warm start does not write every file).
+void TouchCacheEntry(const std::filesystem::path& metaPath) {
+    std::error_code ec;
+    const auto now = std::filesystem::file_time_type::clock::now();
+    const auto last = std::filesystem::last_write_time(metaPath, ec);
+    if (!ec && now - last > std::chrono::hours(1)) std::filesystem::last_write_time(metaPath, now, ec);
+}
+
+struct CacheMaintenanceResult { std::uint64_t removedEntries = 0, removedBytes = 0, keptEntries = 0, keptBytes = 0; };
+
+CacheMaintenanceResult ReclaimCacheDirectory(const std::string& dir, const CacheRetention& policy) {
+    namespace fs = std::filesystem;
+    CacheMaintenanceResult result;
+    std::error_code ec;
+    if (dir.empty() || !fs::is_directory(dir, ec)) return result;
+    const auto now = fs::file_time_type::clock::now();
+    auto ageSeconds = [&](const fs::file_time_type& t) {
+        return t > now ? std::uint64_t(0) : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now - t).count());
+    };
+    struct Entry { std::string key; fs::path meta, obj; std::uint64_t bytes = 0, age = ~0ull; bool hasMeta = false, hasObj = false; };
+    std::map<std::string, Entry> entries;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code fec;
+        if (!it->is_regular_file(fec)) continue;
+        const std::string name = it->path().filename().string();
+        const auto size = static_cast<std::uint64_t>(it->file_size(fec));
+        const auto age = ageSeconds(it->last_write_time(fec));
+        auto endsWith = [&](const char* suf) { const std::string x(suf); return name.size() > x.size() && name.compare(name.size() - x.size(), x.size(), x) == 0; };
+        if (endsWith(".tmp")) {   // abandoned partial write
+            if (age > policy.graceSeconds) { fs::remove(it->path(), fec); result.removedBytes += size; }
+            continue;
+        }
+        std::string key;
+        bool isMeta = false;
+        if (endsWith(".fmeta.json")) { key = name.substr(0, name.size() - 11); isMeta = true; }
+        else if (endsWith(".fobj")) key = name.substr(0, name.size() - 5);
+        else continue;   // not ours
+        auto& e = entries[key];
+        e.key = key; e.bytes += size; e.age = std::min(e.age, age);
+        if (isMeta) { e.meta = it->path(); e.hasMeta = true; } else { e.obj = it->path(); e.hasObj = true; }
+    }
+    std::set<std::string> live;
+    { std::lock_guard<std::mutex> lock(liveKeysMutex()); live = liveKeys(); }
+
+    auto remove = [&](Entry& e) {
+        std::error_code rec;
+        if (e.hasMeta) fs::remove(e.meta, rec);
+        if (e.hasObj) fs::remove(e.obj, rec);
+        result.removedEntries++; result.removedBytes += e.bytes;
+    };
+    std::vector<Entry*> survivors;
+    std::uint64_t total = 0;
+    for (auto& [key, e] : entries) {
+        const bool isLive = live.count(key) != 0;
+        const bool protectedNow = isLive || e.age <= policy.graceSeconds;
+        const bool halfWritten = !(e.hasMeta && e.hasObj);
+        const bool legacy = key.rfind("v2_", 0) != 0;
+        if (!protectedNow && (halfWritten || legacy || e.age > policy.maxAgeSeconds)) { remove(e); continue; }
+        survivors.push_back(&e); total += e.bytes;
+    }
+    if (total > policy.maxBytes) {   // least recently used first, never live or fresh
+        std::sort(survivors.begin(), survivors.end(), [](const Entry* a, const Entry* b) { return a->age > b->age; });
+        for (Entry* e : survivors) {
+            if (total <= policy.maxBytes) break;
+            if (live.count(e->key) != 0 || e->age <= policy.graceSeconds) continue;
+            remove(*e); total -= e->bytes; e->bytes = 0; e->key.clear();
+        }
+    }
+    for (Entry* e : survivors) if (!e->key.empty()) { result.keptEntries++; result.keptBytes += e->bytes; }
+    auto& mc = maintenanceCounters();
+    mc.runs++; mc.removedEntries += result.removedEntries; mc.removedBytes += result.removedBytes;
+    mc.keptEntries = result.keptEntries; mc.keptBytes = result.keptBytes;
+    return result;
+}
+
+// Starts the once-per-process background pass the first time the persistent directory is used. Never blocks the caller.
+struct MaintenanceThread {
+    std::thread t;
+    std::mutex m;
+    std::condition_variable cv;
+    bool stop = false;
+    ~MaintenanceThread() {
+        { std::lock_guard<std::mutex> lock(m); stop = true; }
+        cv.notify_all();
+        if (t.joinable()) t.join();
+    }
+};
+// The pass waits (default 30 s) so the session's own loads are marked live first; process exit wakes it immediately.
+void MaybeStartCacheMaintenance(const std::string& dir) {
+    static std::once_flag once;
+    static MaintenanceThread holder;
+    std::call_once(once, [&] {
+        if (const char* off = std::getenv("FRUST_JIT_CACHE_MAINTENANCE")) { if (off[0] == '0') return; }
+        long long delayMs = 30000;
+        if (const char* d = std::getenv("FRUST_JIT_CACHE_MAINTENANCE_DELAY_MS")) delayMs = std::atoll(d);
+        const auto policy = RetentionFromEnvironment();
+        holder.t = std::thread([dir, policy, delayMs] {
+            {
+                std::unique_lock<std::mutex> lock(holder.m);
+                if (holder.cv.wait_for(lock, std::chrono::milliseconds(delayMs), [] { return holder.stop; })) return;
+            }
+            ReclaimCacheDirectory(dir, policy);
+        });
+    });
+}
+
 std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgTicks, const std::string& triple) {
     std::string cleanTriple;
     cleanTriple.reserve(triple.size());
@@ -463,11 +603,13 @@ bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
         if (auto it = s.compiledCache.find(cacheKey); it != s.compiledCache.end()) {
             out = it->second;
             cacheCounters().memoryHits++;
+            MarkCacheKeyLive(cacheKey);
             return true;
         }
         dir = s.cacheDir;
     }
     if (dir.empty()) return false;
+    MaybeStartCacheMaintenance(dir);
 
     std::error_code ec;
     const auto metaPath = std::filesystem::path(dir) / (cacheKey + ".fmeta.json");
@@ -507,6 +649,9 @@ bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
     if (out.manifestJson.empty()) { out = {}; return reject(); }
 
     cacheCounters().diskHits++;
+    MarkCacheKeyLive(cacheKey);
+    TouchCacheEntry(metaPath);
+    MaybeStartCacheMaintenance(dir);
     std::lock_guard<std::mutex> lock(s.mutex);
     if (s.cacheEnabled) s.compiledCache[cacheKey] = out;
     return true;
@@ -578,6 +723,7 @@ void SaveCacheEntry(const std::string& cacheKey, const CachedPluginObject& entry
         return;
     }
     cacheCounters().stores++;
+    MarkCacheKeyLive(cacheKey);
 }
 
 // Same as CompilePluginModule, but the source is TEXT the host handed over
@@ -861,6 +1007,32 @@ FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_stats(uint64_t* compiles, uin
     if (memoryHits) *memoryHits = c.memoryHits.load();
     if (rejected) *rejected = c.rejected.load();
     if (stores) *stores = c.stores.load();
+}
+
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_reclaim(uint64_t maxBytes, uint64_t maxAgeSeconds, uint64_t graceSeconds,
+                                                           uint64_t* removedEntries, uint64_t* removedBytes,
+                                                           uint64_t* keptEntries, uint64_t* keptBytes) {
+    std::string dir;
+    { auto& s = state(); std::lock_guard<std::mutex> lock(s.mutex); dir = s.cacheDir; }
+    CacheRetention policy = RetentionFromEnvironment();
+    if (maxBytes) policy.maxBytes = maxBytes;
+    if (maxAgeSeconds) policy.maxAgeSeconds = maxAgeSeconds;
+    policy.graceSeconds = graceSeconds;
+    const auto r = ReclaimCacheDirectory(dir, policy);
+    if (removedEntries) *removedEntries = r.removedEntries;
+    if (removedBytes) *removedBytes = r.removedBytes;
+    if (keptEntries) *keptEntries = r.keptEntries;
+    if (keptBytes) *keptBytes = r.keptBytes;
+}
+
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_maintenance_stats(uint64_t* runs, uint64_t* removedEntries, uint64_t* removedBytes,
+                                                                     uint64_t* keptEntries, uint64_t* keptBytes) {
+    auto& c = maintenanceCounters();
+    if (runs) *runs = c.runs.load();
+    if (removedEntries) *removedEntries = c.removedEntries.load();
+    if (removedBytes) *removedBytes = c.removedBytes.load();
+    if (keptEntries) *keptEntries = c.keptEntries.load();
+    if (keptBytes) *keptBytes = c.keptBytes.load();
 }
 
 FRUST_PLUGIN_HOST_API FrustPluginHandle frust_plugin_load(const char* path) {
