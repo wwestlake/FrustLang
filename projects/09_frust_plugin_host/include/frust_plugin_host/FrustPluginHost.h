@@ -248,6 +248,16 @@ FRUST_PLUGIN_HOST_API void frust_plugin_host_clear_cache(void);
 // entries, deleted and recompiled), stores. Any pointer may be null.
 FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_stats(uint64_t* compiles, uint64_t* diskHits, uint64_t* memoryHits,
                                                          uint64_t* rejected, uint64_t* stores);
+// Persistent-cache reclamation. Runs automatically once per process on a background thread the first time the cache directory
+// is used (FRUST_JIT_CACHE_MAX_MB, default 1024; FRUST_JIT_CACHE_MAX_AGE_DAYS, default 30; FRUST_JIT_CACHE_MAINTENANCE=0 disables).
+// Removes orphaned entries (unused for the maximum age, legacy-format, half-written) and, over the size cap, least recently used
+// ones. Never removes an entry this process loaded or stored, nor anything modified within graceSeconds. This call runs one pass
+// synchronously on the configured directory (zero maxBytes/maxAgeSeconds keep the defaults); any output pointer may be null.
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_reclaim(uint64_t maxBytes, uint64_t maxAgeSeconds, uint64_t graceSeconds,
+                                                           uint64_t* removedEntries, uint64_t* removedBytes,
+                                                           uint64_t* keptEntries, uint64_t* keptBytes);
+FRUST_PLUGIN_HOST_API void frust_plugin_host_cache_maintenance_stats(uint64_t* runs, uint64_t* removedEntries, uint64_t* removedBytes,
+                                                                     uint64_t* keptEntries, uint64_t* keptBytes);
 
 // -----------------------------------------------------------------------
 // Lifecycle convenience wrappers - a RECOMMENDED, NOT ENFORCED, naming
