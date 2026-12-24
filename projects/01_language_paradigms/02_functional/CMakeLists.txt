@@ -214,10 +214,10 @@ set_source_files_properties("${FRUST_PARSER_CPP}" "${FRUST_LEXER_CPP}" PROPERTIE
 # frust_runtime: the frust_* C exports core/src declares via extern fn and
 # calls directly (frust_print_str, frust_format_*, frust_buf_*, plus the
 # quote/unquote/build_time AST/JIT primitives). Extracted from what used to
-# be duplicated verbatim in frust_compiler's AND the IDE's own Main.cpp - a real static
+# be duplicated verbatim in the IDE's own Main.cpp - a real static
 # library now, so a frate build-produced standalone linked executable has
 # something to actually link these symbols from, not just JIT-time process-
-# image lookup. Every consumer (frust_compiler, the IDE, and frate's own AOT
+# image lookup. Every consumer (the IDE, and frate's own AOT
 # link step) links this ONE copy instead of each defining its own. The basic
 # exports and optional LLVM-backed metaprogramming exports are separate object
 # files, so regular AOT programs do not pull LLVM unnecessarily.
@@ -233,34 +233,6 @@ if(MSVC)
     target_compile_options(frust_runtime PRIVATE /FS)
 endif()
 target_link_libraries(frust_runtime PRIVATE frust_lang ${FRUST_LLVM_LIBS})
-
-# ------------------------------------------------------------------------------
-# frust_compiler: the CLI front end (file mode + a small REPL loop) on top
-# of frust_lang. File mode needs Codegen/LLVM directly (to find and JIT-run
-# a whole file's `main`), which is a CLI-only concern - ReplSession's public
-# one-shot-evaluate() API is all a host app like the JUCE IDE needs.
-# ------------------------------------------------------------------------------
-add_executable(frust_compiler Main.cpp)
-target_compile_definitions(frust_compiler PRIVATE
-    "FRUST_BUILD_VERSION=\"${FRUST_BUILD_VERSION}\"")
-
-# Main.cpp's FRUST_RUNTIME_EXPORT symbols (frust_format_i64 etc.) need to be
-# visible to the JIT's runtime symbol lookup against this process's own
-# image. dllexport alone handles that on Windows, but on Linux an
-# executable's global symbols aren't in the dynamic symbol table by default
-# regardless of visibility attributes - ENABLE_EXPORTS adds -rdynamic there
-# (a no-op on Windows, where dllexport is already doing the job).
-set_target_properties(frust_compiler PROPERTIES OUTPUT_NAME "frust_compiler_x" ENABLE_EXPORTS ON)
-
-target_include_directories(frust_compiler PRIVATE
-    "${FRUST_GEN_DIR}"
-    "${FRUST_FLEXLEXER_INCLUDE_DIR}"
-)
-
-if(WIN32)
-    target_compile_definitions(frust_compiler PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
-target_link_libraries(frust_compiler PRIVATE frust_lang frust_runtime ${FRUST_LLVM_LIBS})
 
 # ------------------------------------------------------------------------------
 # frate: the package manager's command line. `frate build` compiles in process
@@ -317,11 +289,11 @@ target_link_libraries(frust_environment_smoke PRIVATE frust_lang frust_runtime f
 # ------------------------------------------------------------------------------
 # Install - on Linux, CMAKE_INSTALL_PREFIX is set by the "linux" preset to
 # the shared drive (/mnt/dev/common/user), so `ninja install` (or
-# `cmake --build --target install`) puts frust_compiler on every Pi's PATH
+# `cmake --build --target install`) puts frate on every Pi's PATH
 # via one shared copy, no per-machine build needed. RUNTIME/ARCHIVE are the
 # standard CMake install-component names - RUNTIME is executables (-> bin),
 # ARCHIVE is static libs (-> lib).
 # ------------------------------------------------------------------------------
-install(TARGETS frust_compiler RUNTIME DESTINATION bin)
+install(TARGETS frate_cli RUNTIME DESTINATION bin OPTIONAL)
 install(TARGETS frust_lang ARCHIVE DESTINATION lib)
 install(TARGETS frust_runtime ARCHIVE DESTINATION lib)

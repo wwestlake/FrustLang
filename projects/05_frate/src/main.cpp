@@ -153,7 +153,7 @@ bool linkExecutable(const std::vector<juce::String>& objFiles, const juce::File&
 
                         if (!runtimeLib.existsAsFile()) {
                             std::cerr << "Error: frust_runtime.lib not found at " << runtimeLib.getFullPathName()
-                                      << (packagedInstall ? " - this FRust release is incomplete.\n" : " - build frust_compiler first (it builds frust_runtime alongside it).\n");
+                                      << (packagedInstall ? " - this FRust release is incomplete.\n" : " - build the frust_runtime target first.\n");
                             return false;
                         }
 

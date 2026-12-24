@@ -112,7 +112,7 @@ host stack, not just the one new example).
 - **`AGENTS.md`** (repo root) has the full standing rules list - read it
   before doing anything nontrivial. Rule 10 in particular: any tutorial/doc
   example is a real use-case test of the compiler - run it through
-  `frust_compiler.exe`/`frate` for real before publishing it, and if it
+  the embedded compiler (corpus runner / plug-in host) and `frate` for real before publishing it, and if it
   reveals a real bug, stop, fix the bug, then resume - don't quietly route
   around it with a "safer" example.
 - **`LANGUAGE_GAPS.md`** (`projects/01_language_paradigms/02_functional/`)

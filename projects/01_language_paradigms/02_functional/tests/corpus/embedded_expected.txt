@@ -1,0 +1,42 @@
+test_array | value 103050
+test_array_oob_read_negative | panic
+test_array_oob_write_negative | panic
+test_array_typed | value 7.5
+test_array_typed_binding | value 11
+test_array_typed_oob_negative | panic
+test_block_scope | value 100
+test_block_scope_negative | compile_error
+test_dummy | value 42
+test_effects | value 123.456 789.012 => 42
+test_entry | value 42
+test_enum | value 156
+test_generic_methods | value 1152
+test_loop | value 
+test_match | value 1234
+test_match_negative | compile_error
+test_own_drop_arg_escape | value 7
+test_own_drop_basic | value 5
+test_own_drop_explicit_return | value 55
+test_own_drop_nested_if | value 9
+test_own_drop_reassign | value 33
+test_own_drop_returned | value 42
+test_result_negative | compile_error
+test_result_option | value 6039
+test_type_order | value 20266917
+test_type_order_interface | value 1
+test_typed_let_struct_member | value 7
+test_vector | value 20007
+test_vector_oob_negative | panic
+test_weak_upgrade_dead | value -1
+test_weak_upgrade_live | value 42
+10.000000
+9.000000
+8.000000
+7.000000
+6.000000
+5.000000
+4.000000
+3.000000
+2.000000
+1.000000
+0.000000

@@ -118,7 +118,7 @@ jobs:
           Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$versionText"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "prerelease=$prerelease"
 
-      - name: Configure and build frust_compiler + frate
+      - name: Configure and build frate
         shell: pwsh
         run: |
           $llvmPrefix = "$env:RUNNER_TEMP\vcpkg-cache\vcpkg_installed\x64-windows\share\llvm"
@@ -129,9 +129,9 @@ jobs:
             -DBISON_EXECUTABLE="C:\tools\winflexbison\win_bison.exe" `
             -DFRUST_WINFLEXBISON_DIR="C:\tools\winflexbison" `
             -DFRUST_BUILD_VERSION="${{ steps.classify.outputs.version }}"
-          if ($LASTEXITCODE -ne 0) { throw "CMake configure (frust_compiler) failed." }
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure (frate) failed." }
           cmake --build "build-core" --config Release
-          if ($LASTEXITCODE -ne 0) { throw "Build (frust_compiler) failed." }
+          if ($LASTEXITCODE -ne 0) { throw "Build (frate) failed." }
 
       - name: Configure and build the IDE
         shell: pwsh
@@ -203,7 +203,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage\plugins" | Out-Null
           New-Item -ItemType Directory -Force -Path "$stage\stdlib" | Out-Null
 
-          Copy-Item "bin\Release\frust_compiler.exe" "$stage\bin\"
           Copy-Item "bin\Release\frate.exe" "$stage\bin\"
           Copy-Item "bin\Release\frust_ide.exe" "$stage\bin\"
           Copy-Item "lib\Release\frust_runtime.lib" "$stage\lib\"
