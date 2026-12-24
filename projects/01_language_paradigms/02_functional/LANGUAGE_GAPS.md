@@ -1,3 +1,5 @@
+> **Note (2026-12-24):** the standalone `frust_compiler.exe` command-line compiler has been retired. Where this log says "`frust_compiler.exe` direct-run", the same programs now live in `projects/01_language_paradigms/02_functional/tests/corpus/` and run embedded through `DjehutiSuite/shared/FrustPluginRuntime` (`DjehutiSuiteFrustCorpusTest`).
+
 # Frust: known language gaps - numbered, tracked, in attack order
 
 **Standing instruction, the thing that was missing before**: update an
