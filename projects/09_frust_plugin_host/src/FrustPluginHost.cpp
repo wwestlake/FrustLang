@@ -591,7 +591,8 @@ std::string MakeCacheKey(const std::string& astHash, int32_t optLevel, bool dbgT
     for (unsigned char c : triple) {
         cleanTriple.push_back(std::isalnum(c) ? static_cast<char>(c) : '_');
     }
-    return "v2_" + astHash + "_o" + std::to_string(optLevel) + "_d" + (dbgTicks ? "1" : "0") + "_" + cleanTriple;
+    return "v2_" + astHash + "_o" + std::to_string(optLevel) + "_d" + (dbgTicks ? "1" : "0") + "_" + cleanTriple
+        + "_c" FRUST_COMPILER_STAMP;
 }
 
 bool TryLoadCacheEntry(const std::string& cacheKey, CachedPluginObject& out) {
