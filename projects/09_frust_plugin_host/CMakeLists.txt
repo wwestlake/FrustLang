@@ -78,6 +78,25 @@ target_include_directories(frust_plugin_host PRIVATE
     "${FRUST_FLEXLEXER_INCLUDE_DIR}"
 )
 
+# The script cache is keyed by a script's AST, so the key also names the compiler that produced the object: a hash of the
+# compiler's own sources. A host's cache may be filled by another build of the same sources (a Release compiler serving
+# a Debug host), and must never hand over objects an older compiler made.
+file(GLOB frust_compiler_sources
+    "${CMAKE_CURRENT_SOURCE_DIR}/../01_language_paradigms/02_functional/*.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../01_language_paradigms/02_functional/*.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../01_language_paradigms/02_functional/grammar/*"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp")
+set(frust_compiler_hashes "")
+foreach(source ${frust_compiler_sources})
+    file(MD5 "${source}" source_hash)
+    string(APPEND frust_compiler_hashes "${source_hash}")
+endforeach()
+string(MD5 frust_compiler_stamp "${frust_compiler_hashes}")
+string(SUBSTRING "${frust_compiler_stamp}" 0 12 frust_compiler_stamp)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${frust_compiler_sources})
+set_source_files_properties(src/FrustPluginHost.cpp PROPERTIES
+    COMPILE_DEFINITIONS "FRUST_COMPILER_STAMP=\"${frust_compiler_stamp}\"")
+
 if(WIN32)
     target_compile_definitions(frust_plugin_host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
