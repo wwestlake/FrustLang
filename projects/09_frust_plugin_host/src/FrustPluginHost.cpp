@@ -52,6 +52,12 @@
 #include <llvm/Target/TargetOptions.h>
 #include <llvm/TargetParser/Triple.h>
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
 using namespace frust;
 
 struct FrustPluginHandleImpl; // full definition below; only a pointer is needed as a map key here
@@ -149,6 +155,37 @@ struct HostState {
         }
     }
 
+    // Script allocations go straight to the Windows heap. Resolving them from the process instead gives a Debug build's
+    // scripts the CRT debugging heap, which made allocation-heavy scripts (terrain generation) about a third slower.
+    // Only scripts allocate and free this memory. A host may still register its own malloc and friends over these.
+    void bindScriptHeap() {
+#ifdef _WIN32
+        struct Heap {
+            static void* allocate(std::size_t size) { return HeapAlloc(GetProcessHeap(), 0, size); }
+            static void* allocateZeroed(std::size_t count, std::size_t size) {
+                if (size != 0 && count > static_cast<std::size_t>(-1) / size) return nullptr;
+                return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, count * size);
+            }
+            static void* reallocate(void* old, std::size_t size) {
+                return old ? HeapReAlloc(GetProcessHeap(), 0, old, size) : HeapAlloc(GetProcessHeap(), 0, size);
+            }
+            static void release(void* p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
+        };
+        const std::pair<const char*, void*> functions[] = {
+            { "malloc", reinterpret_cast<void*>(&Heap::allocate) },
+            { "calloc", reinterpret_cast<void*>(&Heap::allocateZeroed) },
+            { "realloc", reinterpret_cast<void*>(&Heap::reallocate) },
+            { "free", reinterpret_cast<void*>(&Heap::release) } };
+        llvm::orc::MangleAndInterner mangle(jit->getExecutionSession(), jit->getDataLayout());
+        for (const auto& [name, address] : functions) {
+            auto err = hostDylib->define(llvm::orc::absoluteSymbols({ { mangle(name),
+                llvm::orc::ExecutorSymbolDef(llvm::orc::ExecutorAddr::fromPtr(address), llvm::JITSymbolFlags::Exported) } }));
+            if (err) { llvm::consumeError(std::move(err)); continue; }
+            registeredHostFunctions[name] = address;
+        }
+#endif
+    }
+
     // Called with `mutex` already held.
     bool ensureInit() {
         if (jit) return true;
@@ -195,6 +232,7 @@ struct HostState {
         if (generator) {
             hostDylib->addGenerator(std::move(*generator));
         }
+        bindScriptHeap();
 
         return true;
     }
